@@ -1,5 +1,63 @@
 import './load-env.js';
+import { isIP } from 'node:net';
 import { z } from 'zod';
+
+const NAMED_TRUST_PROXIES = new Set(['loopback', 'linklocal', 'uniquelocal']);
+
+export type TrustProxySetting = boolean | number | string;
+
+function isValidIpOrCidr(value: string): boolean {
+  const slashIndex = value.indexOf('/');
+  if (slashIndex === -1) {
+    return isIP(value) !== 0;
+  }
+
+  const ip = value.slice(0, slashIndex);
+  const prefixRaw = value.slice(slashIndex + 1);
+  const ipVersion = isIP(ip);
+  if (ipVersion === 0 || !/^\d+$/.test(prefixRaw)) {
+    return false;
+  }
+
+  const prefix = Number(prefixRaw);
+  return ipVersion === 4 ? prefix >= 0 && prefix <= 32 : prefix >= 0 && prefix <= 128;
+}
+
+export function parseTrustProxyValue(raw: string): TrustProxySetting | null {
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed === 'false') {
+    return false;
+  }
+  if (trimmed === 'true') {
+    return null;
+  }
+  if (/^[1-5]$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  if (NAMED_TRUST_PROXIES.has(trimmed)) {
+    return trimmed;
+  }
+  if (isValidIpOrCidr(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+const trustProxySchema = z
+  .string()
+  .default('false')
+  .transform((val, ctx) => {
+    const parsed = parseTrustProxyValue(val);
+    if (parsed === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'TRUST_PROXY must be false, a hop count (1-5), loopback/linklocal/uniquelocal, or an explicit IP/CIDR (never true).',
+      });
+      return z.NEVER;
+    }
+    return parsed;
+  });
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -17,6 +75,7 @@ const envSchema = z.object({
   API_PORT: z.coerce.number().int().positive().default(4000),
   API_BASE_URL: z.string().url().default('http://localhost:4000'),
   WEB_ORIGIN: z.string().url().default('http://localhost:3000'),
+  TRUST_PROXY: trustProxySchema,
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

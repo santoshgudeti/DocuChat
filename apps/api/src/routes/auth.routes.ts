@@ -40,7 +40,8 @@ export function normalizeEmail(email: string): string {
 export interface AuthRouterDeps {
   prisma: PrismaClient;
   requireAuth: RequestHandler;
-  authRateLimiter: RequestHandler;
+  registerRateLimiter: RequestHandler;
+  loginRateLimiter: RequestHandler;
   cookieName: string;
   sessionSecret: string;
   sessionTtlHours: number;
@@ -50,7 +51,7 @@ export interface AuthRouterDeps {
 export function createAuthRouter(deps: AuthRouterDeps): Router {
   const router = Router();
 
-  router.post('/register', deps.authRateLimiter, async (req, res) => {
+  router.post('/register', deps.registerRateLimiter, async (req, res) => {
     const input = registerSchema.parse(req.body);
     const email = normalizeEmail(input.email);
 
@@ -102,7 +103,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
     res.status(201).json(payload);
   });
 
-  router.post('/login', deps.authRateLimiter, async (req, res) => {
+  router.post('/login', deps.loginRateLimiter, async (req, res) => {
     const input = loginSchema.parse(req.body);
     const email = normalizeEmail(input.email);
 

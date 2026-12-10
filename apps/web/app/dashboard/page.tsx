@@ -3,7 +3,7 @@
 import type { DocumentSummaryDto, UserDto } from '@docuchat/shared';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { getCurrentUser, listDocuments, logoutUser } from '@/lib/api';
+import { ApiClientError, getCurrentUser, listDocuments, logoutUser } from '@/lib/api';
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -26,15 +26,18 @@ export default function DashboardPage() {
           return;
         }
 
-        setUser(currentUser);
         const docs = await listDocuments();
-        if (active) {
-          setDocuments(docs);
+        if (!active) return;
+
+        setUser(currentUser);
+        setDocuments(docs);
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiClientError && err.status === 401) {
+          router.replace('/login');
+          return;
         }
-      } catch {
-        if (active) {
-          setError('Unable to verify your session with the API server.');
-        }
+        setError('Unable to verify your session with the API server.');
       } finally {
         if (active) {
           setLoading(false);

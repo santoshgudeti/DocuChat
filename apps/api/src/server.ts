@@ -6,7 +6,7 @@ import { prisma } from './db/prisma.js';
 const app = createApp({
   prisma,
   env,
-  enableRateLimit: env.NODE_ENV !== 'test',
+  rateLimit: { enabled: env.NODE_ENV !== 'test' },
 });
 
 const server = app.listen(env.API_PORT, () => {

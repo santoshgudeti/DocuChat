@@ -68,6 +68,8 @@ model Document {
   deletedAt        DateTime?         @map("deleted_at")
   user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   versions         DocumentVersion[] @relation("DocumentVersions")
+  // SQL migration also enforces composite FK (id, active_version_id) -> document_versions(document_id, id)
+  // with column-scoped ON DELETE SET NULL ("active_version_id"), which Prisma schema syntax cannot express.
   activeVersion    DocumentVersion?  @relation("ActiveDocumentVersion", fields: [activeVersionId], references: [id], onDelete: SetNull)
 
   @@index([userId, status])
@@ -92,6 +94,7 @@ model DocumentVersion {
   chunks            DocumentChunk[]
 
   @@unique([documentId, versionNumber])
+  @@unique([documentId, id])
   @@index([documentId, processingStatus])
   @@map("document_versions")
 }

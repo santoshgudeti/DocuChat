@@ -32,7 +32,7 @@ const testEnv = parseEnv({
 });
 
 const prisma = createPrismaClient(testDatabaseUrl);
-const app = createApp({ prisma, env: testEnv, enableRateLimit: false });
+const app = createApp({ prisma, env: testEnv, rateLimit: { enabled: false } });
 
 function extractSessionCookie(setCookieHeader: string[] | string | undefined): string {
   const headers = Array.isArray(setCookieHeader)

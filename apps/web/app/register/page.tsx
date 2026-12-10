@@ -2,32 +2,26 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useState, type FormEvent } from 'react';
-import { ApiClientError, getCurrentUser, registerUser } from '@/lib/api';
+import { useState, type FormEvent } from 'react';
+import { ApiClientError, registerUser } from '@/lib/api';
+import { useRedirectIfAuthenticated } from '@/lib/use-redirect-if-authenticated';
 
 export default function RegisterPage() {
   const router = useRouter();
+  const checkingSession = useRedirectIfAuthenticated();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    getCurrentUser()
-      .then((user) => {
-        if (active && user) {
-          router.replace('/dashboard');
-        }
-      })
-      .catch(() => {
-        // Ignore session pre-check errors on the registration page.
-      });
-    return () => {
-      active = false;
-    };
-  }, [router]);
+  if (checkingSession) {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-md items-center justify-center px-6">
+        <p className="text-sm text-slate-600">Checking session...</p>
+      </main>
+    );
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

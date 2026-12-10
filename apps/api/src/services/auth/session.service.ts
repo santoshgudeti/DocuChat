@@ -97,10 +97,17 @@ export async function findValidSession(
   }
 
   if (now.getTime() - session.lastUsedAt.getTime() > LAST_USED_REFRESH_MS) {
-    await prisma.session.update({
-      where: { id: session.id },
+    const updated = await prisma.session.updateMany({
+      where: {
+        id: session.id,
+        expiresAt: { gt: now },
+      },
       data: { lastUsedAt: now },
     });
+
+    if (updated.count === 0) {
+      return null;
+    }
   }
 
   return {

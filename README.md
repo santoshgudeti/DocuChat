@@ -103,16 +103,16 @@ DATABASE_URL="postgresql://docuchat:docuchat_dev_only@localhost:5432/docuchat_te
 
 - **Opaque CSPRNG tokens**: 32 random bytes (`base64url`) are sent in the `HttpOnly` cookie while only `HMAC-SHA256(SESSION_TOKEN_SECRET, rawToken)` is persisted in `sessions.token_hash`.
 - **Cookie flags**: `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` in `production`, and bounded `Max-Age` (`SESSION_TTL_HOURS`, default 168h). Expired sessions are rejected and deleted on lookup.
-- **CSRF defense-in-depth**: Beyond `SameSite=Lax`, mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) enforce `Origin` / `Referer` matching `WEB_ORIGIN` and require `X-CSRF-Protection: 1` when a session cookie is sent without a matching `Origin`.
-- **Rate limiting**: `POST /auth/register` and `POST /auth/login` are rate-limited via `express-rate-limit` (30 requests per 15-minute window).
+- **CSRF defense-in-depth**: Beyond `SameSite=Lax`, all mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`, including `/auth/login` and `/auth/register`) enforce `Origin` / `Referer` matching `WEB_ORIGIN` (rejecting `Origin: null`) and require either matching `Origin` or `X-CSRF-Protection: 1`.
+- **Independent rate limiting & proxy trust**: `POST /auth/register` (10 req / 15 min) and `POST /auth/login` (20 req / 15 min) use independent `express-rate-limit` instances. `TRUST_PROXY` defaults to `false` so forged `X-Forwarded-For` headers cannot rotate rate-limit identity; set `TRUST_PROXY` explicitly (e.g., `1`, `loopback`, or an explicit IP/CIDR — never `true`) only when deployed behind a reverse proxy that strips/overwrites forwarded headers.
 
 ## Database schema overview
 
-Defined in [apps/api/prisma/schema.prisma](apps/api/prisma/schema.prisma) and [apps/api/prisma/migrations/20261210142452_init/migration.sql](apps/api/prisma/migrations/20261210142452_init/migration.sql):
+Defined in [apps/api/prisma/schema.prisma](apps/api/prisma/schema.prisma) and migrations ([20261210142452_init](apps/api/prisma/migrations/20261210142452_init/migration.sql), [20261210145300_active_version_parent_integrity](apps/api/prisma/migrations/20261210145300_active_version_parent_integrity/migration.sql)):
 
 - `users`: accounts (`id`, normalized `email`, `password_hash`, `name`).
 - `sessions`: opaque session hashes (`token_hash`, `user_id`, `expires_at`, `last_used_at`).
-- `documents`: user-owned documents (`user_id`, `title`, metadata, `status`, `active_version_id`, `deleted_at`).
+- `documents`: user-owned documents (`user_id`, `title`, metadata, `status`, `active_version_id`, `deleted_at`), with a SQL-enforced composite FK `(id, active_version_id) -> document_versions(document_id, id)` (`ON DELETE SET NULL ("active_version_id")`) so a document can never point to another document's version.
 - `document_versions`: immutable document versions (`document_id`, `version_number`, `storage_key`, `content_hash`, `processing_status`).
 - `document_chunks`: extracted page-scoped chunks with `embedding vector(768)` and an HNSW `vector_cosine_ops` index.
 - `conversations`, `messages`, `message_sources`: user-owned chat history and backend-persisted chunk citations.

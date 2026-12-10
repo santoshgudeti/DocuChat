@@ -12,18 +12,40 @@ import { errorHandler } from './middleware/error.middleware.js';
 import { createAuthRouter } from './routes/auth.routes.js';
 import { createDocumentsRouter } from './routes/documents.routes.js';
 
+export interface RateLimitOptions {
+  enabled?: boolean;
+  windowMs?: number;
+  registerMax?: number;
+  loginMax?: number;
+}
+
 export interface CreateAppOptions {
   prisma: PrismaClient;
   env: AppEnv;
-  enableRateLimit?: boolean;
+  rateLimit?: RateLimitOptions;
 }
 
 const noopMiddleware: RequestHandler = (_req, _res, next) => next();
 
-export function createApp({ prisma, env, enableRateLimit = true }: CreateAppOptions): Express {
+function createAuthEndpointLimiter(windowMs: number, max: number, message: string): RequestHandler {
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      error: {
+        code: 'RATE_LIMITED',
+        message,
+      },
+    },
+  });
+}
+
+export function createApp({ prisma, env, rateLimit: rateLimitOptions }: CreateAppOptions): Express {
   const app = express();
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', env.TRUST_PROXY);
   app.use(helmet());
   app.use(
     cors({
@@ -37,23 +59,28 @@ export function createApp({ prisma, env, enableRateLimit = true }: CreateAppOpti
   app.use(
     createCsrfMiddleware({
       allowedOrigin: env.WEB_ORIGIN,
-      cookieName: env.SESSION_COOKIE_NAME,
     }),
   );
 
-  const authRateLimiter = enableRateLimit
-    ? rateLimit({
-        windowMs: 15 * 60 * 1000,
-        max: 30,
-        standardHeaders: true,
-        legacyHeaders: false,
-        message: {
-          error: {
-            code: 'RATE_LIMITED',
-            message: 'Too many authentication attempts. Please try again later.',
-          },
-        },
-      })
+  const rateLimitEnabled = rateLimitOptions?.enabled ?? true;
+  const windowMs = rateLimitOptions?.windowMs ?? 15 * 60 * 1000;
+  const registerMax = rateLimitOptions?.registerMax ?? 10;
+  const loginMax = rateLimitOptions?.loginMax ?? 20;
+
+  const registerRateLimiter = rateLimitEnabled
+    ? createAuthEndpointLimiter(
+        windowMs,
+        registerMax,
+        'Too many registration attempts. Please try again later.',
+      )
+    : noopMiddleware;
+
+  const loginRateLimiter = rateLimitEnabled
+    ? createAuthEndpointLimiter(
+        windowMs,
+        loginMax,
+        'Too many login attempts. Please try again later.',
+      )
     : noopMiddleware;
 
   const requireAuth = createRequireAuth(prisma, {
@@ -85,7 +112,8 @@ export function createApp({ prisma, env, enableRateLimit = true }: CreateAppOpti
     createAuthRouter({
       prisma,
       requireAuth,
-      authRateLimiter,
+      registerRateLimiter,
+      loginRateLimiter,
       cookieName: env.SESSION_COOKIE_NAME,
       sessionSecret: env.SESSION_TOKEN_SECRET,
       sessionTtlHours: env.SESSION_TTL_HOURS,
