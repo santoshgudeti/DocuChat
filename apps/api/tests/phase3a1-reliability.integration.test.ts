@@ -8,6 +8,12 @@ import { createApp } from '../src/app.js';
 import { parseEnv } from '../src/config/env.js';
 import { createPrismaClient } from '../src/db/prisma.js';
 import { createServerLifecycle } from '../src/lifecycle.js';
+import {
+  MAX_DELETION_ATTEMPTS,
+  listExhaustedDeletionTasks,
+  processDocumentDeletionTasks,
+  retryExhaustedDeletionTask,
+} from '../src/services/deletion.service.js';
 import { reconcileStorageAndDeletions } from '../src/services/reconciliation.service.js';
 import {
   createLocalStorageBackend,
@@ -632,5 +638,466 @@ describe('Phase 3A.1: Concurrency, EXDEV, Multer Cleanup, Lifecycle & Directory 
     const posixErr = new Error('EACCES: unlink /var/lib/docuchat/storage/u/d.pdf');
     expect(sanitizeErrorForLog(winErr)).not.toContain('C:\\Users');
     expect(sanitizeErrorForLog(posixErr)).not.toContain('/var/lib/docuchat');
+  });
+
+  it('A & B. reconciliation skips exhausted task (attempts = 10) while explicit DELETE recovers and purges it', async () => {
+    const realStorage = createLocalStorageBackend(storageRoot);
+    let unlinkCalls = 0;
+    let shouldFail = true;
+    const controlledStorage: StorageBackend = {
+      async unlinkStorageKey(storageKey) {
+        unlinkCalls += 1;
+        if (shouldFail) {
+          throw new Error('EACCES: permission denied');
+        }
+        return realStorage.unlinkStorageKey(storageKey);
+      },
+      removeEmptyDocumentDir: realStorage.removeEmptyDocumentDir,
+    };
+
+    const app = createApp({
+      prisma,
+      env: makeTestEnv(storageRoot),
+      rateLimit: { enabled: false },
+      storage: controlledStorage,
+    });
+    const { cookie, userId } = await registerAndGetCookie(app, 'exhaust-del@example.com');
+
+    const up = await request(app)
+      .post('/documents')
+      .set('Cookie', cookie)
+      .set('Origin', 'http://localhost:3000')
+      .attach('file', makePdfBuffer('exhaust-test'), {
+        filename: 'exhaust.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(201);
+    const docId = up.body.document.id as string;
+    const ver = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: docId } });
+    const filePath = resolveStoragePath(storageRoot, ver.storageKey);
+
+    await prisma.document.update({
+      where: { id: docId },
+      data: { status: 'DELETED', deletedAt: new Date(), activeVersionId: null },
+    });
+    await prisma.storageDeletionTask.create({
+      data: {
+        documentId: docId,
+        userId,
+        storageKey: ver.storageKey,
+        attempts: MAX_DELETION_ATTEMPTS,
+        lastError: 'EACCES: permission denied',
+        nextRetryAt: new Date(Date.now() - 10_000),
+      },
+    });
+
+    // A. Background reconciliation does NOT retry exhausted task
+    const recReport = await reconcileStorageAndDeletions(prisma, storageRoot, controlledStorage);
+    expect(recReport.retriedDocuments).toBe(0);
+    expect(recReport.finalizedDocuments).toBe(0);
+    expect(unlinkCalls).toBe(0);
+
+    const taskAfterRec = await prisma.storageDeletionTask.findUniqueOrThrow({
+      where: { storageKey: ver.storageKey },
+    });
+    expect(taskAfterRec.attempts).toBe(MAX_DELETION_ATTEMPTS);
+    await expect(fs.access(filePath)).resolves.toBeUndefined();
+
+    // B. Resolve underlying failure -> explicit DELETE recovers & purges
+    shouldFail = false;
+    const delRes = await request(app)
+      .delete(`/documents/${docId}`)
+      .set('Cookie', cookie)
+      .set('Origin', 'http://localhost:3000');
+
+    expect(delRes.status).toBe(200);
+    expect(delRes.body).toEqual({ deleted: true, id: docId });
+    expect(unlinkCalls).toBe(1);
+    expect(await prisma.document.count({ where: { id: docId } })).toBe(0);
+    expect(await prisma.storageDeletionTask.count({ where: { documentId: docId } })).toBe(0);
+    await expect(fs.access(filePath)).rejects.toThrow();
+  });
+
+  it('C. internal recovery helper lists exhausted tasks without storage paths and retries them safely', async () => {
+    const realStorage = createLocalStorageBackend(storageRoot);
+    let shouldFail = true;
+    const controlledStorage: StorageBackend = {
+      async unlinkStorageKey(storageKey) {
+        if (shouldFail) {
+          throw new Error('EBUSY: locked');
+        }
+        return realStorage.unlinkStorageKey(storageKey);
+      },
+      removeEmptyDocumentDir: realStorage.removeEmptyDocumentDir,
+    };
+
+    const app = createApp({
+      prisma,
+      env: makeTestEnv(storageRoot),
+      rateLimit: { enabled: false },
+      storage: controlledStorage,
+    });
+    const owner = await registerAndGetCookie(app, 'helper-owner@example.com');
+    const other = await registerAndGetCookie(app, 'helper-other@example.com');
+
+    const up = await request(app)
+      .post('/documents')
+      .set('Cookie', owner.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .attach('file', makePdfBuffer('helper-test'), {
+        filename: 'helper.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(201);
+    const docId = up.body.document.id as string;
+    const ver = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: docId } });
+
+    await prisma.document.update({
+      where: { id: docId },
+      data: { status: 'DELETED', deletedAt: new Date(), activeVersionId: null },
+    });
+    await prisma.storageDeletionTask.create({
+      data: {
+        documentId: docId,
+        userId: owner.userId,
+        storageKey: ver.storageKey,
+        attempts: MAX_DELETION_ATTEMPTS,
+        lastError: 'EBUSY: locked',
+      },
+    });
+
+    const exhausted = await listExhaustedDeletionTasks(prisma, { userId: owner.userId });
+    expect(exhausted).toHaveLength(1);
+    expect(exhausted[0]).toMatchObject({
+      documentId: docId,
+      userId: owner.userId,
+      attempts: MAX_DELETION_ATTEMPTS,
+      lastError: 'EBUSY: locked',
+    });
+    expect('storageKey' in exhausted[0]!).toBe(false);
+
+    // Other user cannot invoke recovery helper on owner's task
+    await expect(
+      retryExhaustedDeletionTask(prisma, controlledStorage, docId, other.userId),
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    shouldFail = false;
+    const outcome = await retryExhaustedDeletionTask(
+      prisma,
+      controlledStorage,
+      docId,
+      owner.userId,
+    );
+    expect(outcome).toEqual({ remaining: 0, activeClaimCount: 0, purged: true });
+    expect(await listExhaustedDeletionTasks(prisma, { userId: owner.userId })).toEqual([]);
+    expect(await prisma.document.count({ where: { id: docId } })).toBe(0);
+  });
+
+  it('D. reclaims an incomplete deletion task with an expired claim lease', async () => {
+    const app = createApp({ prisma, env: makeTestEnv(storageRoot), rateLimit: { enabled: false } });
+    const { cookie, userId } = await registerAndGetCookie(app, 'expired-claim@example.com');
+
+    const up = await request(app)
+      .post('/documents')
+      .set('Cookie', cookie)
+      .set('Origin', 'http://localhost:3000')
+      .attach('file', makePdfBuffer('expired-lease'), {
+        filename: 'expired.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(201);
+    const docId = up.body.document.id as string;
+    const ver = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: docId } });
+
+    await prisma.document.update({
+      where: { id: docId },
+      data: { status: 'DELETED', deletedAt: new Date(), activeVersionId: null },
+    });
+    await prisma.storageDeletionTask.create({
+      data: {
+        documentId: docId,
+        userId,
+        storageKey: ver.storageKey,
+        claimOwner: 'crashed-worker-uuid',
+        claimExpiresAt: new Date(Date.now() - 10_000),
+        nextRetryAt: new Date(Date.now() - 10_000),
+      },
+    });
+
+    const report = await reconcileStorageAndDeletions(
+      prisma,
+      storageRoot,
+      createLocalStorageBackend(storageRoot),
+    );
+    expect(report.retriedDocuments).toBe(1);
+    expect(report.finalizedDocuments).toBe(1);
+    expect(await prisma.document.count({ where: { id: docId } })).toBe(0);
+    expect(await listAllFilesRecursively(storageRoot)).toEqual([]);
+  });
+
+  it('E. stale worker using old claimOwner cannot overwrite or complete a newly claimed task', async () => {
+    const realStorage = createLocalStorageBackend(storageRoot);
+    const app = createApp({ prisma, env: makeTestEnv(storageRoot), rateLimit: { enabled: false } });
+    const { cookie, userId } = await registerAndGetCookie(app, 'stale-fence@example.com');
+
+    const up = await request(app)
+      .post('/documents')
+      .set('Cookie', cookie)
+      .set('Origin', 'http://localhost:3000')
+      .attach('file', makePdfBuffer('stale-fence'), {
+        filename: 'fence.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(201);
+    const docId = up.body.document.id as string;
+    const ver = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: docId } });
+
+    await prisma.document.update({
+      where: { id: docId },
+      data: { status: 'DELETED', deletedAt: new Date(), activeVersionId: null },
+    });
+    await prisma.storageDeletionTask.create({
+      data: {
+        documentId: docId,
+        userId,
+        storageKey: ver.storageKey,
+        nextRetryAt: new Date(Date.now() - 5000),
+      },
+    });
+
+    let signalW1Entered!: () => void;
+    const w1Entered = new Promise<void>((r) => {
+      signalW1Entered = r;
+    });
+    let releaseW1!: () => void;
+    const w1Gate = new Promise<void>((r) => {
+      releaseW1 = r;
+    });
+
+    const w1Storage: StorageBackend = {
+      async unlinkStorageKey() {
+        signalW1Entered();
+        await w1Gate;
+        // Return success even though W1's lease expired while paused
+        return { removed: true, wasMissing: false };
+      },
+      removeEmptyDocumentDir: realStorage.removeEmptyDocumentDir,
+    };
+
+    let signalW2Entered!: () => void;
+    const w2Entered = new Promise<void>((r) => {
+      signalW2Entered = r;
+    });
+    let releaseW2!: () => void;
+    const w2Gate = new Promise<void>((r) => {
+      releaseW2 = r;
+    });
+
+    const w2Storage: StorageBackend = {
+      async unlinkStorageKey(storageKey) {
+        signalW2Entered();
+        await w2Gate;
+        return realStorage.unlinkStorageKey(storageKey);
+      },
+      removeEmptyDocumentDir: realStorage.removeEmptyDocumentDir,
+    };
+
+    const w1Promise = processDocumentDeletionTasks(prisma, w1Storage, docId, userId, {
+      forceDirect: true,
+    });
+    await w1Entered;
+
+    const claimedByW1 = await prisma.storageDeletionTask.findUniqueOrThrow({
+      where: { storageKey: ver.storageKey },
+    });
+    expect(claimedByW1.claimOwner).not.toBeNull();
+
+    // Expire W1's claim in PostgreSQL and let W2 reclaim with a new claimOwner
+    await prisma.$executeRaw`
+      UPDATE storage_deletion_tasks
+      SET claim_expires_at = NOW() - interval '5 seconds'
+      WHERE id = ${claimedByW1.id}::uuid
+    `;
+
+    const w2Promise = processDocumentDeletionTasks(prisma, w2Storage, docId, userId, {
+      forceDirect: true,
+    });
+    await w2Entered;
+
+    const claimedByW2 = await prisma.storageDeletionTask.findUniqueOrThrow({
+      where: { storageKey: ver.storageKey },
+    });
+    expect(claimedByW2.claimOwner).not.toBeNull();
+    expect(claimedByW2.claimOwner).not.toBe(claimedByW1.claimOwner);
+
+    // Release stale W1 while W2 holds the active claim -> W1 must NOT mark completedAt or purge
+    releaseW1();
+    const w1Outcome = await w1Promise;
+    expect(w1Outcome.purged).toBe(false);
+
+    const taskWhileW2Active = await prisma.storageDeletionTask.findUniqueOrThrow({
+      where: { storageKey: ver.storageKey },
+    });
+    expect(taskWhileW2Active.completedAt).toBeNull();
+    expect(taskWhileW2Active.claimOwner).toBe(claimedByW2.claimOwner);
+
+    // Release W2 -> completes and purges cleanly
+    releaseW2();
+    const w2Outcome = await w2Promise;
+    expect(w2Outcome).toEqual({ remaining: 0, activeClaimCount: 0, purged: true });
+    expect(await prisma.document.count({ where: { id: docId } })).toBe(0);
+  });
+
+  it('F. forceDirect cannot steal an active unexpired claim belonging to another worker', async () => {
+    const realStorage = createLocalStorageBackend(storageRoot);
+    const app = createApp({ prisma, env: makeTestEnv(storageRoot), rateLimit: { enabled: false } });
+    const { cookie, userId } = await registerAndGetCookie(app, 'no-steal@example.com');
+
+    const up = await request(app)
+      .post('/documents')
+      .set('Cookie', cookie)
+      .set('Origin', 'http://localhost:3000')
+      .attach('file', makePdfBuffer('no-steal'), {
+        filename: 'nosteal.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(201);
+    const docId = up.body.document.id as string;
+    const ver = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: docId } });
+
+    await prisma.document.update({
+      where: { id: docId },
+      data: { status: 'DELETED', deletedAt: new Date(), activeVersionId: null },
+    });
+    await prisma.storageDeletionTask.create({
+      data: {
+        documentId: docId,
+        userId,
+        storageKey: ver.storageKey,
+      },
+    });
+
+    let signalActiveEntered!: () => void;
+    const activeEntered = new Promise<void>((r) => {
+      signalActiveEntered = r;
+    });
+    let releaseActive!: () => void;
+    const activeGate = new Promise<void>((r) => {
+      releaseActive = r;
+    });
+
+    let unlinkCount = 0;
+    const trackedStorage: StorageBackend = {
+      async unlinkStorageKey(storageKey) {
+        unlinkCount += 1;
+        if (unlinkCount === 1) {
+          signalActiveEntered();
+          await activeGate;
+        }
+        return realStorage.unlinkStorageKey(storageKey);
+      },
+      removeEmptyDocumentDir: realStorage.removeEmptyDocumentDir,
+    };
+
+    const firstWorker = processDocumentDeletionTasks(prisma, trackedStorage, docId, userId, {
+      forceDirect: false,
+    });
+    await activeEntered;
+
+    // Second worker calls forceDirect=true while first worker's 30s claim is still active
+    const stealAttempt = await processDocumentDeletionTasks(
+      prisma,
+      trackedStorage,
+      docId,
+      userId,
+      { forceDirect: true },
+    );
+    expect(unlinkCount).toBe(1);
+    expect(stealAttempt).toEqual({ remaining: 1, activeClaimCount: 1, purged: false });
+
+    releaseActive();
+    const firstOutcome = await firstWorker;
+    expect(firstOutcome).toEqual({ remaining: 0, activeClaimCount: 0, purged: true });
+  });
+
+  it('G. emits terminal-exhaustion structured log once on 9 -> 10 transition without paths or duplicates', async () => {
+    const realStorage = createLocalStorageBackend(storageRoot);
+    const failingStorage: StorageBackend = {
+      async unlinkStorageKey() {
+        throw new Error(`EACCES: cannot unlink ${path.join(storageRoot, 'secret-file.pdf')}`);
+      },
+      removeEmptyDocumentDir: realStorage.removeEmptyDocumentDir,
+    };
+
+    const app = createApp({
+      prisma,
+      env: makeTestEnv(storageRoot),
+      rateLimit: { enabled: false },
+      storage: failingStorage,
+    });
+    const { cookie, userId } = await registerAndGetCookie(app, 'exhaust-log@example.com');
+
+    const up = await request(app)
+      .post('/documents')
+      .set('Cookie', cookie)
+      .set('Origin', 'http://localhost:3000')
+      .attach('file', makePdfBuffer('exhaust-log'), {
+        filename: 'log.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(201);
+    const docId = up.body.document.id as string;
+    const ver = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: docId } });
+
+    await prisma.document.update({
+      where: { id: docId },
+      data: { status: 'DELETED', deletedAt: new Date(), activeVersionId: null },
+    });
+    const task = await prisma.storageDeletionTask.create({
+      data: {
+        documentId: docId,
+        userId,
+        storageKey: ver.storageKey,
+        attempts: 8,
+        nextRetryAt: new Date(Date.now() - 5000),
+      },
+    });
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const getExhaustedLogs = () =>
+      errSpy.mock.calls
+        .map((args) => String(args[0]))
+        .filter((msg) => msg.includes('storage_deletion_task_exhausted'));
+
+    // Transition 8 -> 9: no terminal exhaustion log yet
+    await processDocumentDeletionTasks(prisma, failingStorage, docId, userId, { forceDirect: true });
+    expect(getExhaustedLogs()).toHaveLength(0);
+
+    // Transition 9 -> 10: emits exactly 1 structured log without storage paths
+    await processDocumentDeletionTasks(prisma, failingStorage, docId, userId, { forceDirect: true });
+    const logsAt10 = getExhaustedLogs();
+    expect(logsAt10).toHaveLength(1);
+    const parsed = JSON.parse(logsAt10[0]!) as Record<string, unknown>;
+    expect(parsed).toMatchObject({
+      event: 'storage_deletion_task_exhausted',
+      taskId: task.id,
+      documentId: docId,
+      attempts: 10,
+    });
+    expect(String(parsed.error)).not.toContain(storageRoot);
+    expect(String(parsed.error)).not.toContain(ver.storageKey);
+
+    // Subsequent reconciliation passes emit NO duplicate exhaustion alerts
+    await prisma.storageDeletionTask.update({
+      where: { id: task.id },
+      data: { nextRetryAt: new Date(Date.now() - 5000) },
+    });
+    await reconcileStorageAndDeletions(prisma, storageRoot, failingStorage);
+    await reconcileStorageAndDeletions(prisma, storageRoot, failingStorage);
+    expect(getExhaustedLogs()).toHaveLength(1);
+
+    // Subsequent direct retry failure (10 -> 11) also emits NO duplicate exhaustion alert
+    await processDocumentDeletionTasks(prisma, failingStorage, docId, userId, { forceDirect: true });
+    expect(getExhaustedLogs()).toHaveLength(1);
   });
 });

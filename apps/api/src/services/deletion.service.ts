@@ -17,6 +17,15 @@ interface ClaimedDeletionTask {
   claimOwner: string;
 }
 
+export interface ExhaustedDeletionTaskInfo {
+  id: string;
+  documentId: string;
+  userId: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: Date;
+}
+
 function computeBackoffMs(attempts: number): number {
   const exponent = Math.max(0, attempts - 1);
   return Math.min(60 * 60 * 1000, 30_000 * 2 ** exponent);
@@ -34,6 +43,9 @@ function isRecordNotFoundError(err: unknown): boolean {
 /**
  * Atomically claims eligible incomplete deletion tasks for a document via FOR UPDATE SKIP LOCKED
  * and sets a 30s lease (claim_owner / claim_expires_at). Transaction closes immediately before disk I/O.
+ *
+ * Background reconciliation (forceDirect=false) stops at MAX_DELETION_ATTEMPTS; explicit direct retries
+ * (forceDirect=true) can still claim exhausted tasks while respecting active unexpired leases.
  */
 async function claimDeletionTasks(
   prisma: PrismaClient,
@@ -62,7 +74,7 @@ async function claimDeletionTasks(
         AND completed_at IS NULL
         AND (claim_expires_at IS NULL OR claim_expires_at <= NOW())
         AND (${options.forceDirect}::boolean = true OR next_retry_at <= NOW())
-        AND attempts < ${options.maxAttempts}
+        AND (${options.forceDirect}::boolean = true OR attempts < ${options.maxAttempts})
       ORDER BY created_at ASC
       FOR UPDATE SKIP LOCKED
     )
@@ -165,9 +177,11 @@ export async function processDocumentDeletionTasks(
         },
       });
     } catch (err) {
-      const nextRetryAt = new Date(Date.now() + computeBackoffMs(task.attempts + 1));
+      const nextAttempts = task.attempts + 1;
+      const nextRetryAt = new Date(Date.now() + computeBackoffMs(nextAttempts));
+      const sanitizedError = sanitizeErrorForLog(err);
       try {
-        await prisma.storageDeletionTask.updateMany({
+        const updated = await prisma.storageDeletionTask.updateMany({
           where: {
             id: task.id,
             completedAt: null,
@@ -175,12 +189,24 @@ export async function processDocumentDeletionTasks(
           },
           data: {
             attempts: { increment: 1 },
-            lastError: sanitizeErrorForLog(err),
+            lastError: sanitizedError,
             nextRetryAt,
             claimOwner: null,
             claimExpiresAt: null,
           },
         });
+
+        if (updated.count === 1 && nextAttempts === MAX_DELETION_ATTEMPTS) {
+          console.error(
+            JSON.stringify({
+              event: 'storage_deletion_task_exhausted',
+              taskId: task.id,
+              documentId: task.documentId,
+              attempts: nextAttempts,
+              error: sanitizedError,
+            }),
+          );
+        }
       } catch (updateErr) {
         if (!isRecordNotFoundError(updateErr)) {
           throw updateErr;
@@ -189,19 +215,19 @@ export async function processDocumentDeletionTasks(
     }
   }
 
-  const now = new Date();
-  const [remaining, activeClaimCount] = await Promise.all([
+  const [remaining, activeClaimRows] = await Promise.all([
     prisma.storageDeletionTask.count({
       where: { documentId, completedAt: null },
     }),
-    prisma.storageDeletionTask.count({
-      where: {
-        documentId,
-        completedAt: null,
-        claimExpiresAt: { gt: now },
-      },
-    }),
+    prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT COUNT(*)::int AS count
+      FROM storage_deletion_tasks
+      WHERE document_id = ${documentId}::uuid
+        AND completed_at IS NULL
+        AND claim_expires_at > NOW()
+    `,
   ]);
+  const activeClaimCount = activeClaimRows[0]?.count ?? 0;
 
   if (remaining === 0) {
     const purged = await finalizePurgeDeletedDocument(prisma, storage, documentId, userId);
@@ -209,6 +235,61 @@ export async function processDocumentDeletionTasks(
   }
 
   return { remaining, activeClaimCount, purged: false };
+}
+
+/**
+ * Internal operator helper: lists incomplete deletion tasks that have exhausted automated retries.
+ * Does not expose storage paths or internal filesystem locations.
+ */
+export async function listExhaustedDeletionTasks(
+  prisma: PrismaClient,
+  filter: { userId?: string; documentId?: string } = {},
+): Promise<ExhaustedDeletionTaskInfo[]> {
+  return prisma.storageDeletionTask.findMany({
+    where: {
+      completedAt: null,
+      attempts: { gte: MAX_DELETION_ATTEMPTS },
+      ...(filter.userId ? { userId: filter.userId } : {}),
+      ...(filter.documentId ? { documentId: filter.documentId } : {}),
+    },
+    orderBy: { createdAt: 'asc' },
+    select: {
+      id: true,
+      documentId: true,
+      userId: true,
+      attempts: true,
+      lastError: true,
+      createdAt: true,
+    },
+  });
+}
+
+/**
+ * Internal operator recovery helper: retries incomplete deletion tasks for an owned document
+ * through the standard claim-and-unlink pipeline (enforcing ownership and active-claim safety).
+ */
+export async function retryExhaustedDeletionTask(
+  prisma: PrismaClient,
+  storage: StorageBackend,
+  documentId: string,
+  userId: string,
+): Promise<{ remaining: number; activeClaimCount: number; purged: boolean }> {
+  const ownedTask = await prisma.storageDeletionTask.findFirst({
+    where: {
+      documentId,
+      userId,
+      completedAt: null,
+    },
+    select: { id: true },
+  });
+
+  if (!ownedTask) {
+    throw notFound('No pending deletion task found for document.');
+  }
+
+  return processDocumentDeletionTasks(prisma, storage, documentId, userId, {
+    forceDirect: true,
+  });
 }
 
 /**
