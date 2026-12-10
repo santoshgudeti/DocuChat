@@ -1,0 +1,23 @@
+import '../../config/load-env.js';
+import { GoogleGenAI } from '@google/genai';
+
+/**
+ * Create the Gemini SDK client lazily so the API can boot before a developer
+ * has configured a key. AI routes must call this only after configuration
+ * has been checked; the key is never sent to the browser.
+ */
+export function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured. Add it to the server .env file.');
+  }
+
+  return new GoogleGenAI({ apiKey });
+}
+
+export const geminiModels = {
+  generation: process.env.GEMINI_GENERATION_MODEL ?? 'gemini-2.5-flash',
+  embedding: process.env.GEMINI_EMBEDDING_MODEL ?? 'gemini-embedding-001',
+  embeddingDimensions: Number(process.env.GEMINI_EMBEDDING_DIMENSIONS ?? 768),
+} as const;

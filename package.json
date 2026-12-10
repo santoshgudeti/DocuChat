@@ -1,0 +1,17 @@
+{
+  "name": "docuchat",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c blue,green \"npm run dev --workspace @docuchat/api\" \"npm run dev --workspace @docuchat/web\"",
+    "build": "npm run build --workspace @docuchat/shared && npm run build --workspace @docuchat/api && npm run build --workspace @docuchat/web",
+    "typecheck": "npm run build --workspace @docuchat/shared && npm run typecheck --workspace @docuchat/api && npm run typecheck --workspace @docuchat/web",
+    "db:up": "docker compose up -d db",
+    "db:down": "docker compose down",
+    "db:logs": "docker compose logs -f db"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}
