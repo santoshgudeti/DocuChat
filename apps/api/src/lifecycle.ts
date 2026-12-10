@@ -5,6 +5,8 @@ export interface ServerLifecycleOptions {
   server: Pick<Server, 'close'>;
   runReconciliation: () => Promise<unknown>;
   disconnectDb: () => Promise<void>;
+  startWorker?: () => void;
+  stopWorker?: () => Promise<void>;
   reconcileIntervalMs?: number;
   onError?: (message: string) => void;
 }
@@ -53,6 +55,7 @@ export function createServerLifecycle(options: ServerLifecycleOptions): ServerLi
     if (stopped || timer) {
       return;
     }
+    options.startWorker?.();
     void triggerReconciliation();
     timer = setInterval(() => {
       void triggerReconciliation();
@@ -76,9 +79,14 @@ export function createServerLifecycle(options: ServerLifecycleOptions): ServerLi
         options.server.close(() => resolve());
       });
 
-      if (inFlightReconciliation) {
-        await inFlightReconciliation.catch(() => undefined);
-      }
+      await Promise.all([
+        options.stopWorker
+          ? options.stopWorker().catch((err) => {
+              logError(`Worker shutdown error: ${sanitizeErrorForLog(err)}`);
+            })
+          : Promise.resolve(),
+        inFlightReconciliation ? inFlightReconciliation.catch(() => undefined) : Promise.resolve(),
+      ]);
 
       await options.disconnectDb();
     })();

@@ -96,6 +96,19 @@ const envSchema = z.object({
   INGEST_MAX_CHUNKS: z.coerce.number().int().positive().max(10_000).default(1500),
   INGEST_MAX_EXTRACTED_CHARS: z.coerce.number().int().positive().max(20_000_000).default(2_000_000),
   INGEST_JOB_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600_000).default(120_000),
+  INGEST_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(4).default(2),
+  INGEST_LEASE_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
+  INGEST_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
+  INGEST_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+  INGEST_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
+}).superRefine((data, ctx) => {
+  if (data.INGEST_HEARTBEAT_INTERVAL_MS >= data.INGEST_LEASE_SECONDS * 1000) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['INGEST_HEARTBEAT_INTERVAL_MS'],
+      message: 'INGEST_HEARTBEAT_INTERVAL_MS must be strictly less than INGEST_LEASE_SECONDS * 1000.',
+    });
+  }
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

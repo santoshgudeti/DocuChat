@@ -3,6 +3,8 @@ import { createApp } from './app.js';
 import { env } from './config/env.js';
 import { prisma } from './db/prisma.js';
 import { createServerLifecycle } from './lifecycle.js';
+import { GeminiEmbeddingProvider } from './services/ingestion/embedding.service.js';
+import { createIngestionWorker } from './services/ingestion/ingestion-worker.service.js';
 import { reconcileStorageAndDeletions } from './services/reconciliation.service.js';
 import {
   createLocalStorageBackend,
@@ -13,11 +15,36 @@ const storage = createLocalStorageBackend(env.STORAGE_ROOT);
 
 await ensureStorageDirectories(env.STORAGE_ROOT);
 
+const embeddingProvider = new GeminiEmbeddingProvider({
+  apiKey: env.GEMINI_API_KEY,
+  model: env.GEMINI_EMBEDDING_MODEL,
+  dimensions: env.GEMINI_EMBEDDING_DIMENSIONS,
+  batchSize: env.GEMINI_EMBEDDING_BATCH_SIZE,
+  requestTimeoutMs: env.GEMINI_REQUEST_TIMEOUT_MS,
+});
+
+const ingestionWorker = createIngestionWorker({
+  prisma,
+  storage,
+  embeddingProvider,
+  maxUploadBytes: env.MAX_UPLOAD_BYTES,
+  maxPages: env.INGEST_MAX_PAGES,
+  maxChunks: env.INGEST_MAX_CHUNKS,
+  maxExtractedChars: env.INGEST_MAX_EXTRACTED_CHARS,
+  jobTimeoutMs: env.INGEST_JOB_TIMEOUT_MS,
+  concurrency: env.INGEST_WORKER_CONCURRENCY,
+  leaseMs: env.INGEST_LEASE_SECONDS * 1000,
+  heartbeatIntervalMs: env.INGEST_HEARTBEAT_INTERVAL_MS,
+  pollIntervalMs: env.INGEST_POLL_INTERVAL_MS,
+  maxAttempts: env.INGEST_MAX_ATTEMPTS,
+});
+
 const app = createApp({
   prisma,
   env,
   storage,
   rateLimit: { enabled: env.NODE_ENV !== 'test' },
+  onDocumentQueued: () => ingestionWorker.notifyNewJob(),
 });
 
 const server = app.listen(env.API_PORT, () => {
@@ -28,6 +55,8 @@ const lifecycle = createServerLifecycle({
   server,
   runReconciliation: () => reconcileStorageAndDeletions(prisma, env.STORAGE_ROOT, storage),
   disconnectDb: () => prisma.$disconnect(),
+  startWorker: () => ingestionWorker.start(),
+  stopWorker: () => ingestionWorker.stop(),
 });
 
 lifecycle.start();

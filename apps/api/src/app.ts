@@ -29,6 +29,7 @@ export interface CreateAppOptions {
   env: AppEnv;
   rateLimit?: RateLimitOptions;
   storage?: StorageBackend;
+  onDocumentQueued?: () => void;
 }
 
 const noopMiddleware: RequestHandler = (_req, _res, next) => next();
@@ -53,6 +54,7 @@ export function createApp({
   env,
   rateLimit: rateLimitOptions,
   storage: customStorage,
+  onDocumentQueued,
 }: CreateAppOptions): Express {
   const app = express();
 
@@ -154,6 +156,7 @@ export function createApp({
       maxUploadBytes: env.MAX_UPLOAD_BYTES,
       maxGlobalQueued: env.INGEST_MAX_GLOBAL_QUEUED,
       maxUserOutstanding: env.INGEST_MAX_USER_OUTSTANDING,
+      onDocumentQueued,
     }),
   );
 

@@ -45,6 +45,7 @@ export interface DocumentsRouterDeps {
   maxUploadBytes: number;
   maxGlobalQueued: number;
   maxUserOutstanding: number;
+  onDocumentQueued?: () => void;
 }
 
 export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
@@ -124,6 +125,7 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
         title: body.title,
       });
 
+      deps.onDocumentQueued?.();
       res.status(201).json(created);
     } finally {
       await cleanupTrackedStagedFiles(req);
@@ -165,6 +167,7 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
         originalName: req.file.originalname,
       });
 
+      deps.onDocumentQueued?.();
       res.status(202).json(result);
     } finally {
       await cleanupTrackedStagedFiles(req);
