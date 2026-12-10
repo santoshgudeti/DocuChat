@@ -10,6 +10,7 @@ coverage/
 *.pem
 *.key
 *credentials*.json
-storage/
+/storage/
+/apps/api/storage/
 *.log
 .DS_Store
