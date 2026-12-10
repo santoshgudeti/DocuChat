@@ -1,0 +1,116 @@
+import cookieParser from 'cookie-parser';
+import cors from 'cors';
+import express, { type Express, type RequestHandler } from 'express';
+import { rateLimit } from 'express-rate-limit';
+import helmet from 'helmet';
+import type { PrismaClient } from '@prisma/client';
+import type { HealthStatus } from '@docuchat/shared';
+import type { AppEnv } from './config/env.js';
+import { createRequireAuth } from './middleware/auth.middleware.js';
+import { createCsrfMiddleware } from './middleware/csrf.middleware.js';
+import { errorHandler } from './middleware/error.middleware.js';
+import { createAuthRouter } from './routes/auth.routes.js';
+import { createDocumentsRouter } from './routes/documents.routes.js';
+
+export interface CreateAppOptions {
+  prisma: PrismaClient;
+  env: AppEnv;
+  enableRateLimit?: boolean;
+}
+
+const noopMiddleware: RequestHandler = (_req, _res, next) => next();
+
+export function createApp({ prisma, env, enableRateLimit = true }: CreateAppOptions): Express {
+  const app = express();
+
+  app.set('trust proxy', 1);
+  app.use(helmet());
+  app.use(
+    cors({
+      origin: env.WEB_ORIGIN,
+      credentials: true,
+      allowedHeaders: ['Content-Type', 'X-CSRF-Protection'],
+    }),
+  );
+  app.use(cookieParser());
+  app.use(express.json({ limit: '1mb' }));
+  app.use(
+    createCsrfMiddleware({
+      allowedOrigin: env.WEB_ORIGIN,
+      cookieName: env.SESSION_COOKIE_NAME,
+    }),
+  );
+
+  const authRateLimiter = enableRateLimit
+    ? rateLimit({
+        windowMs: 15 * 60 * 1000,
+        max: 30,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: {
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Too many authentication attempts. Please try again later.',
+          },
+        },
+      })
+    : noopMiddleware;
+
+  const requireAuth = createRequireAuth(prisma, {
+    cookieName: env.SESSION_COOKIE_NAME,
+    sessionSecret: env.SESSION_TOKEN_SECRET,
+    nodeEnv: env.NODE_ENV,
+  });
+
+  app.get('/health', async (_req, res) => {
+    let database: 'ok' | 'error' = 'ok';
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+    } catch {
+      database = 'error';
+    }
+
+    const payload: HealthStatus = {
+      status: 'ok',
+      service: 'docuchat-api',
+      timestamp: new Date().toISOString(),
+      database,
+    };
+
+    res.status(database === 'ok' ? 200 : 503).json(payload);
+  });
+
+  app.use(
+    '/auth',
+    createAuthRouter({
+      prisma,
+      requireAuth,
+      authRateLimiter,
+      cookieName: env.SESSION_COOKIE_NAME,
+      sessionSecret: env.SESSION_TOKEN_SECRET,
+      sessionTtlHours: env.SESSION_TTL_HOURS,
+      nodeEnv: env.NODE_ENV,
+    }),
+  );
+
+  app.use(
+    '/documents',
+    createDocumentsRouter({
+      prisma,
+      requireAuth,
+    }),
+  );
+
+  app.use((_req, res) => {
+    res.status(404).json({
+      error: {
+        code: 'NOT_FOUND',
+        message: 'Route not found.',
+      },
+    });
+  });
+
+  app.use(errorHandler);
+
+  return app;
+}

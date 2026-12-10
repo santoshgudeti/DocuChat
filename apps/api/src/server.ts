@@ -1,23 +1,30 @@
 import './config/load-env.js';
-import cors from 'cors';
-import express from 'express';
-import helmet from 'helmet';
+import { createApp } from './app.js';
+import { env } from './config/env.js';
+import { prisma } from './db/prisma.js';
 
-const app = express();
-const port = Number(process.env.API_PORT ?? 4000);
-
-app.use(helmet());
-app.use(cors({ origin: process.env.WEB_ORIGIN ?? 'http://localhost:3000' }));
-app.use(express.json({ limit: '1mb' }));
-
-app.get('/health', (_req, res) => {
-  res.status(200).json({
-    status: 'ok',
-    service: 'docuchat-api',
-    timestamp: new Date().toISOString(),
-  });
+const app = createApp({
+  prisma,
+  env,
+  enableRateLimit: env.NODE_ENV !== 'test',
 });
 
-app.listen(port, () => {
-  console.log(`DocuChat API listening on http://localhost:${port}`);
+const server = app.listen(env.API_PORT, () => {
+  console.log(`DocuChat API listening on http://localhost:${env.API_PORT}`);
+});
+
+async function shutdown(signal: string): Promise<void> {
+  console.log(`Received ${signal}, shutting down DocuChat API...`);
+  server.close(async () => {
+    await prisma.$disconnect();
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});
+
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
 });

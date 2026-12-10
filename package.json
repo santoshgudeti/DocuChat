@@ -7,6 +7,9 @@
     "dev": "concurrently -k -n api,web -c blue,green \"npm run dev --workspace @docuchat/api\" \"npm run dev --workspace @docuchat/web\"",
     "build": "npm run build --workspace @docuchat/shared && npm run build --workspace @docuchat/api && npm run build --workspace @docuchat/web",
     "typecheck": "npm run build --workspace @docuchat/shared && npm run typecheck --workspace @docuchat/api && npm run typecheck --workspace @docuchat/web",
+    "test": "npm run build --workspace @docuchat/shared && npm run test --workspace @docuchat/api",
+    "prisma:generate": "npm run prisma:generate --workspace @docuchat/api",
+    "prisma:migrate": "npm run prisma:migrate --workspace @docuchat/api",
     "db:up": "docker compose up -d db",
     "db:down": "docker compose down",
     "db:logs": "docker compose logs -f db"

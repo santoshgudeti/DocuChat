@@ -1,0 +1,163 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DocumentStatus {
+  ACTIVE
+  ARCHIVED
+  DELETED
+}
+
+enum ProcessingStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+model User {
+  id            String         @id @default(uuid()) @db.Uuid
+  email         String         @unique
+  passwordHash  String         @map("password_hash")
+  name          String?
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  sessions      Session[]
+  documents     Document[]
+  conversations Conversation[]
+
+  @@map("users")
+}
+
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  tokenHash  String   @unique @map("token_hash")
+  expiresAt  DateTime @map("expires_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  lastUsedAt DateTime @default(now()) @map("last_used_at")
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model Document {
+  id               String            @id @default(uuid()) @db.Uuid
+  userId           String            @map("user_id") @db.Uuid
+  title            String
+  originalFilename String            @map("original_filename")
+  mimeType         String            @map("mime_type")
+  fileSize         Int               @map("file_size")
+  status           DocumentStatus    @default(ACTIVE)
+  activeVersionId  String?           @unique @map("active_version_id") @db.Uuid
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
+  deletedAt        DateTime?         @map("deleted_at")
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  versions         DocumentVersion[] @relation("DocumentVersions")
+  activeVersion    DocumentVersion?  @relation("ActiveDocumentVersion", fields: [activeVersionId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
+  @@index([userId, deletedAt])
+  @@map("documents")
+}
+
+model DocumentVersion {
+  id                String           @id @default(uuid()) @db.Uuid
+  documentId        String           @map("document_id") @db.Uuid
+  versionNumber     Int              @map("version_number")
+  storageKey        String           @unique @map("storage_key")
+  contentHash       String           @map("content_hash")
+  processingStatus  ProcessingStatus @default(PENDING) @map("processing_status")
+  errorMessage      String?          @map("error_message")
+  pageCount         Int?             @map("page_count")
+  summary           String?
+  createdAt         DateTime         @default(now()) @map("created_at")
+  processedAt       DateTime?        @map("processed_at")
+  document          Document         @relation("DocumentVersions", fields: [documentId], references: [id], onDelete: Cascade)
+  activeForDocument Document?        @relation("ActiveDocumentVersion")
+  chunks            DocumentChunk[]
+
+  @@unique([documentId, versionNumber])
+  @@index([documentId, processingStatus])
+  @@map("document_versions")
+}
+
+model DocumentChunk {
+  id                String                        @id @default(uuid()) @db.Uuid
+  documentVersionId String                        @map("document_version_id") @db.Uuid
+  chunkIndex        Int                           @map("chunk_index")
+  content           String
+  pageStart         Int                           @map("page_start")
+  pageEnd           Int                           @map("page_end")
+  embedding         Unsupported("vector(768)")?
+  metadata          Json?
+  createdAt         DateTime                      @default(now()) @map("created_at")
+  documentVersion   DocumentVersion               @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+  messageSources    MessageSource[]
+
+  @@unique([documentVersionId, chunkIndex])
+  @@index([documentVersionId])
+  @@map("document_chunks")
+}
+
+model Conversation {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  title     String
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  Message[]
+
+  @@index([userId, updatedAt])
+  @@map("conversations")
+}
+
+model Message {
+  id             String          @id @default(uuid()) @db.Uuid
+  conversationId String          @map("conversation_id") @db.Uuid
+  role           MessageRole
+  content        String
+  createdAt      DateTime        @default(now()) @map("created_at")
+  conversation   Conversation    @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sources        MessageSource[]
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+model MessageSource {
+  id                String        @id @default(uuid()) @db.Uuid
+  messageId         String        @map("message_id") @db.Uuid
+  documentChunkId   String        @map("document_chunk_id") @db.Uuid
+  documentId        String        @map("document_id") @db.Uuid
+  documentVersionId String        @map("document_version_id") @db.Uuid
+  documentTitle     String        @map("document_title")
+  pageStart         Int           @map("page_start")
+  pageEnd           Int           @map("page_end")
+  quoteSnippet      String        @map("quote_snippet")
+  similarityScore   Float?        @map("similarity_score")
+  rank              Int
+  createdAt         DateTime      @default(now()) @map("created_at")
+  message           Message       @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  documentChunk     DocumentChunk @relation(fields: [documentChunkId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, documentChunkId])
+  @@index([messageId])
+  @@index([documentChunkId])
+  @@map("message_sources")
+}
