@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { PrismaClient } from '@prisma/client';
-import { Router, type RequestHandler } from 'express';
+import { Router, type Request, type RequestHandler } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import { deleteOwnedDocument } from '../services/deletion.service.js';
@@ -52,6 +52,26 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
   router.use(deps.requireAuth);
 
   const tmpDir = path.join(path.resolve(deps.storageRoot), TEMP_DIR_NAME);
+  const stagedFilesByRequest = new WeakMap<Request, Set<string>>();
+
+  function trackStagedFile(req: Request, filePath: string): void {
+    let files = stagedFilesByRequest.get(req);
+    if (!files) {
+      files = new Set<string>();
+      stagedFilesByRequest.set(req, files);
+    }
+    files.add(filePath);
+  }
+
+  async function cleanupTrackedStagedFiles(req: Request): Promise<void> {
+    const files = stagedFilesByRequest.get(req);
+    if (!files) return;
+    stagedFilesByRequest.delete(req);
+    for (const filePath of files) {
+      await safeUnlinkPath(filePath).catch(() => undefined);
+    }
+  }
+
   const upload = multer({
     storage: multer.diskStorage({
       destination: (_req, _file, cb) => {
@@ -59,8 +79,10 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
           .then(() => cb(null, tmpDir))
           .catch((err) => cb(err as Error, tmpDir));
       },
-      filename: (_req, _file, cb) => {
-        cb(null, `${randomUUID()}.tmp`);
+      filename: (req, _file, cb) => {
+        const filename = `${randomUUID()}.tmp`;
+        trackStagedFile(req, path.join(tmpDir, filename));
+        cb(null, filename);
       },
     }),
     limits: {
@@ -70,6 +92,16 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
     },
   });
 
+  const singlePdfUpload: RequestHandler = (req, res, next) => {
+    upload.single('file')(req, res, (err) => {
+      if (err) {
+        void cleanupTrackedStagedFiles(req).finally(() => next(err));
+        return;
+      }
+      next();
+    });
+  };
+
   const admissionConfig = {
     storageRoot: deps.storageRoot,
     maxUploadBytes: deps.maxUploadBytes,
@@ -77,7 +109,7 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
     maxUserOutstanding: deps.maxUserOutstanding,
   };
 
-  router.post('/', deps.uploadRateLimiter, upload.single('file'), async (req, res) => {
+  router.post('/', deps.uploadRateLimiter, singlePdfUpload, async (req, res) => {
     const stagedPath = req.file?.path;
     try {
       if (!req.file || !stagedPath) {
@@ -94,6 +126,7 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
 
       res.status(201).json(created);
     } finally {
+      await cleanupTrackedStagedFiles(req);
       if (stagedPath) {
         await safeUnlinkPath(stagedPath).catch(() => undefined);
       }
@@ -117,7 +150,7 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
     res.status(200).json({ versions });
   });
 
-  router.post('/:id/versions', deps.uploadRateLimiter, upload.single('file'), async (req, res) => {
+  router.post('/:id/versions', deps.uploadRateLimiter, singlePdfUpload, async (req, res) => {
     const stagedPath = req.file?.path;
     try {
       const { id } = docIdParamSchema.parse(req.params);
@@ -134,6 +167,7 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
 
       res.status(202).json(result);
     } finally {
+      await cleanupTrackedStagedFiles(req);
       if (stagedPath) {
         await safeUnlinkPath(stagedPath).catch(() => undefined);
       }

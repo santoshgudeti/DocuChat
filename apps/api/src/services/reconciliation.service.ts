@@ -9,6 +9,7 @@ import {
 import {
   TEMP_DIR_NAME,
   ensureStorageDirectories,
+  removeEmptyDocAndUserDirs,
   safeUnlinkPath,
   type StorageBackend,
 } from './storage/local-storage.service.js';
@@ -75,6 +76,7 @@ export async function reconcileStorageAndDeletions(
       completedAt: null,
       nextRetryAt: { lte: now },
       attempts: { lt: MAX_DELETION_ATTEMPTS },
+      OR: [{ claimExpiresAt: null }, { claimExpiresAt: { lte: now } }],
     },
     select: { documentId: true, userId: true },
     distinct: ['documentId'],
@@ -87,6 +89,7 @@ export async function reconcileStorageAndDeletions(
       storage,
       item.documentId,
       item.userId,
+      { forceDirect: false },
     );
     if (outcome.purged) {
       report.finalizedDocuments += 1;
@@ -128,7 +131,7 @@ export async function reconcileStorageAndDeletions(
     }
   }
 
-  // 3. Sweep stale .part files and aged unreferenced canonical .pdf orphans
+  // 3. Sweep stale .part files, aged unreferenced canonical .pdf orphans, and empty directories
   for (const userEntry of await listDirEntriesSafe(canonicalRoot)) {
     if (!userEntry.isDirectory() || userEntry.name === TEMP_DIR_NAME) continue;
     const userDir = path.join(canonicalRoot, userEntry.name);
@@ -136,6 +139,7 @@ export async function reconcileStorageAndDeletions(
     for (const docEntry of await listDirEntriesSafe(userDir)) {
       if (!docEntry.isDirectory()) continue;
       const docDir = path.join(userDir, docEntry.name);
+      let cleanedInsideDocDir = false;
 
       for (const fileEntry of await listDirEntriesSafe(docDir)) {
         if (!fileEntry.isFile()) continue;
@@ -150,6 +154,7 @@ export async function reconcileStorageAndDeletions(
             const res = await safeUnlinkPath(fullPath);
             if (res.removed && !res.wasMissing) {
               report.cleanedPartFiles += 1;
+              cleanedInsideDocDir = true;
             }
           }
           continue;
@@ -175,8 +180,15 @@ export async function reconcileStorageAndDeletions(
           const res = await safeUnlinkPath(fullPath);
           if (res.removed && !res.wasMissing) {
             report.cleanedOrphanFiles += 1;
+            cleanedInsideDocDir = true;
           }
         }
+      }
+
+      if (cleanedInsideDocDir) {
+        await removeEmptyDocAndUserDirs(canonicalRoot, userEntry.name, docEntry.name).catch(
+          () => undefined,
+        );
       }
     }
   }

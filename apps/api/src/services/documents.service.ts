@@ -5,6 +5,7 @@ import { AppError, conflict, notFound } from '../utils/errors.js';
 import {
   buildVersionStorageKey,
   moveStagedFileToPermanent,
+  removeEmptyDocAndUserDirs,
   safeUnlinkPath,
   sanitizeOriginalFilename,
   validateAndHashPdfFile,
@@ -178,6 +179,9 @@ export async function createDocumentWithInitialVersion(
     return { document: detailDto, version: versionDto };
   } catch (err) {
     await safeUnlinkPath(permanentPath).catch(() => undefined);
+    await removeEmptyDocAndUserDirs(config.storageRoot, input.userId, documentId).catch(
+      () => undefined,
+    );
     throw err;
   }
 }
@@ -300,6 +304,9 @@ export async function createReplacementVersion(
     };
   } catch (err) {
     await safeUnlinkPath(permanentPath).catch(() => undefined);
+    await removeEmptyDocAndUserDirs(config.storageRoot, input.userId, input.documentId).catch(
+      () => undefined,
+    );
     if (
       typeof err === 'object' &&
       err !== null &&

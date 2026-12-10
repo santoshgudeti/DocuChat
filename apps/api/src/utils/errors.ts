@@ -31,3 +31,27 @@ export function notFound(message = 'Resource not found.', code = 'NOT_FOUND'): A
 export function conflict(message: string, code = 'CONFLICT'): AppError {
   return new AppError(409, code, message);
 }
+
+/**
+ * Redacts host filesystem paths (Windows drive paths and POSIX paths) from error messages
+ * so ordinary logs and persisted diagnostics retain error codes/classification without leaking server paths.
+ */
+export function sanitizeErrorForLog(err: unknown): string {
+  if (!(err instanceof Error)) {
+    return 'Unknown error';
+  }
+
+  const errno = err as NodeJS.ErrnoException;
+  const redactedMessage = err.message
+    .replace(/[A-Za-z]:\\[^\s'",;)]+/g, '<path>')
+    .replace(/(^|\s)\/[^\s'",;)]+/g, '$1<path>')
+    .trim();
+
+  if (errno.code && errno.syscall) {
+    return `${errno.code} during ${errno.syscall}`.slice(0, 300);
+  }
+  if (errno.code) {
+    return `${errno.code}: ${redactedMessage}`.slice(0, 300);
+  }
+  return redactedMessage.slice(0, 300) || err.name;
+}

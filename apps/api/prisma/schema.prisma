@@ -127,17 +127,19 @@ model DocumentChunk {
 }
 
 model StorageDeletionTask {
-  id          String    @id @default(uuid()) @db.Uuid
-  documentId  String    @map("document_id") @db.Uuid
-  userId      String    @map("user_id") @db.Uuid
-  storageKey  String    @unique @map("storage_key")
-  attempts    Int       @default(0)
-  lastError   String?   @map("last_error")
-  completedAt DateTime? @map("completed_at")
-  nextRetryAt DateTime  @default(now()) @map("next_retry_at")
-  createdAt   DateTime  @default(now()) @map("created_at")
+  id             String    @id @default(uuid()) @db.Uuid
+  documentId     String    @map("document_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  storageKey     String    @unique @map("storage_key")
+  attempts       Int       @default(0)
+  lastError      String?   @map("last_error")
+  claimOwner     String?   @map("claim_owner")
+  claimExpiresAt DateTime? @map("claim_expires_at")
+  completedAt    DateTime? @map("completed_at")
+  nextRetryAt    DateTime  @default(now()) @map("next_retry_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
 
-  @@index([completedAt, nextRetryAt])
+  @@index([completedAt, nextRetryAt, claimExpiresAt], map: "storage_deletion_tasks_claim_idx")
   @@index([documentId, completedAt])
   @@map("storage_deletion_tasks")
 }

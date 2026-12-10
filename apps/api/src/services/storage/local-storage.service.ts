@@ -18,6 +18,29 @@ export interface StorageBackend {
   removeEmptyDocumentDir(userId: string, documentId: string): Promise<void>;
 }
 
+export interface FileMoveOps {
+  rename: (oldPath: string, newPath: string) => Promise<void>;
+  copyToPartAndSync: (stagedPath: string, partPath: string) => Promise<void>;
+  chmod: (targetPath: string, mode: number) => Promise<void>;
+}
+
+const defaultFileMoveOps: FileMoveOps = {
+  rename: (oldPath, newPath) => fs.rename(oldPath, newPath),
+  async copyToPartAndSync(stagedPath: string, partPath: string): Promise<void> {
+    await pipeline(
+      createReadStream(stagedPath),
+      createWriteStream(partPath, { mode: 0o600, flags: 'w' }),
+    );
+    const partHandle = await fs.open(partPath, 'r+');
+    try {
+      await partHandle.sync();
+    } finally {
+      await partHandle.close();
+    }
+  },
+  chmod: (targetPath, mode) => fs.chmod(targetPath, mode),
+};
+
 /**
  * Ensures private storage root and staging directory exist with owner-only permissions (0o700).
  */
@@ -29,6 +52,10 @@ export async function ensureStorageDirectories(storageRoot: string): Promise<voi
 
 /**
  * Resolves a storage key strictly inside storageRoot, blocking path traversal and malformed keys.
+ *
+ * Security assumptions:
+ * - STORAGE_ROOT resides outside public web directories with owner-only permissions (0o700).
+ * - Storage keys are server-generated UUID paths, so users cannot plant symlinks inside STORAGE_ROOT.
  */
 export function resolveStoragePath(storageRoot: string, storageKey: string): string {
   if (!storageKey || storageKey.includes('\0') || storageKey.includes('\\')) {
@@ -121,12 +148,13 @@ export async function moveStagedFileToPermanent(
   stagedPath: string,
   storageRoot: string,
   storageKey: string,
+  ops: FileMoveOps = defaultFileMoveOps,
 ): Promise<string> {
   const targetPath = resolveStoragePath(storageRoot, storageKey);
   await fs.mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
 
   try {
-    await fs.rename(stagedPath, targetPath);
+    await ops.rename(stagedPath, targetPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code !== 'EXDEV') {
@@ -135,17 +163,8 @@ export async function moveStagedFileToPermanent(
 
     const partPath = `${targetPath}.part`;
     try {
-      await pipeline(
-        createReadStream(stagedPath),
-        createWriteStream(partPath, { mode: 0o600, flags: 'w' }),
-      );
-      const partHandle = await fs.open(partPath, 'r+');
-      try {
-        await partHandle.sync();
-      } finally {
-        await partHandle.close();
-      }
-      await fs.rename(partPath, targetPath);
+      await ops.copyToPartAndSync(stagedPath, partPath);
+      await ops.rename(partPath, targetPath);
       await safeUnlinkPath(stagedPath);
     } catch (copyErr) {
       await safeUnlinkPath(partPath).catch(() => undefined);
@@ -153,7 +172,7 @@ export async function moveStagedFileToPermanent(
     }
   }
 
-  await fs.chmod(targetPath, 0o600).catch(() => undefined);
+  await ops.chmod(targetPath, 0o600).catch(() => undefined);
   return targetPath;
 }
 
@@ -169,6 +188,32 @@ export async function safeUnlinkPath(absPath: string): Promise<StorageUnlinkResu
   }
 }
 
+async function rmdirIfEmptySafe(absDir: string): Promise<void> {
+  try {
+    await fs.rmdir(absDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') {
+      throw err;
+    }
+  }
+}
+
+/**
+ * Best-effort removes empty <userId>/<documentId> and <userId> directories inside storageRoot.
+ * Never removes non-empty directories and never resolves outside storageRoot.
+ */
+export async function removeEmptyDocAndUserDirs(
+  storageRoot: string,
+  userId: string,
+  documentId: string,
+): Promise<void> {
+  const docDir = resolveStoragePath(storageRoot, `${userId}/${documentId}`);
+  const userDir = resolveStoragePath(storageRoot, userId);
+  await rmdirIfEmptySafe(docDir);
+  await rmdirIfEmptySafe(userDir);
+}
+
 export function createLocalStorageBackend(storageRoot: string): StorageBackend {
   const canonicalRoot = path.resolve(storageRoot);
 
@@ -179,15 +224,7 @@ export function createLocalStorageBackend(storageRoot: string): StorageBackend {
     },
 
     async removeEmptyDocumentDir(userId: string, documentId: string): Promise<void> {
-      const docDir = resolveStoragePath(canonicalRoot, `${userId}/${documentId}`);
-      try {
-        await fs.rmdir(docDir);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') {
-          throw err;
-        }
-      }
+      await removeEmptyDocAndUserDirs(canonicalRoot, userId, documentId);
     },
   };
 }

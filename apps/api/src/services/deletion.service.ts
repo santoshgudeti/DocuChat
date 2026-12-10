@@ -1,20 +1,82 @@
 import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
-import { AppError, notFound } from '../utils/errors.js';
+import { AppError, notFound, sanitizeErrorForLog } from '../utils/errors.js';
 import type { StorageBackend } from './storage/local-storage.service.js';
 
 export const MAX_DELETION_ATTEMPTS = 10;
+const CLAIM_LEASE_SECONDS = 30;
+const CONCURRENT_WAIT_TIMEOUT_MS = 3000;
+const CONCURRENT_WAIT_POLL_MS = 25;
+
+interface ClaimedDeletionTask {
+  id: string;
+  documentId: string;
+  userId: string;
+  storageKey: string;
+  attempts: number;
+  claimOwner: string;
+}
 
 function computeBackoffMs(attempts: number): number {
   const exponent = Math.max(0, attempts - 1);
   return Math.min(60 * 60 * 1000, 30_000 * 2 ** exponent);
 }
 
-function toSafeErrorMessage(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message.slice(0, 300);
-  }
-  return 'Storage deletion error';
+function isRecordNotFoundError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: string }).code === 'P2025'
+  );
+}
+
+/**
+ * Atomically claims eligible incomplete deletion tasks for a document via FOR UPDATE SKIP LOCKED
+ * and sets a 30s lease (claim_owner / claim_expires_at). Transaction closes immediately before disk I/O.
+ */
+async function claimDeletionTasks(
+  prisma: PrismaClient,
+  documentId: string,
+  options: { forceDirect: boolean; maxAttempts: number },
+): Promise<ClaimedDeletionTask[]> {
+  const claimOwner = randomUUID();
+
+  const rows = await prisma.$queryRaw<
+    Array<{
+      id: string;
+      document_id: string;
+      user_id: string;
+      storage_key: string;
+      attempts: number;
+      claim_owner: string;
+    }>
+  >`
+    UPDATE storage_deletion_tasks
+    SET claim_owner = ${claimOwner},
+        claim_expires_at = NOW() + (${CLAIM_LEASE_SECONDS} * interval '1 second')
+    WHERE id IN (
+      SELECT id
+      FROM storage_deletion_tasks
+      WHERE document_id = ${documentId}::uuid
+        AND completed_at IS NULL
+        AND (claim_expires_at IS NULL OR claim_expires_at <= NOW())
+        AND (${options.forceDirect}::boolean = true OR next_retry_at <= NOW())
+        AND attempts < ${options.maxAttempts}
+      ORDER BY created_at ASC
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, document_id, user_id, storage_key, attempts, claim_owner
+  `;
+
+  return rows.map((row) => ({
+    id: row.id,
+    documentId: row.document_id,
+    userId: row.user_id,
+    storageKey: row.storage_key,
+    attempts: row.attempts,
+    claimOwner: row.claim_owner,
+  }));
 }
 
 export async function finalizePurgeDeletedDocument(
@@ -79,52 +141,80 @@ export async function processDocumentDeletionTasks(
   storage: StorageBackend,
   documentId: string,
   userId: string,
-): Promise<{ remaining: number; purged: boolean }> {
-  const tasks = await prisma.storageDeletionTask.findMany({
-    where: { documentId, completedAt: null },
-    orderBy: { createdAt: 'asc' },
+  options: { forceDirect?: boolean } = {},
+): Promise<{ remaining: number; activeClaimCount: number; purged: boolean }> {
+  const claimed = await claimDeletionTasks(prisma, documentId, {
+    forceDirect: options.forceDirect ?? false,
+    maxAttempts: MAX_DELETION_ATTEMPTS,
   });
 
-  for (const task of tasks) {
+  for (const task of claimed) {
     try {
       await storage.unlinkStorageKey(task.storageKey);
       await prisma.storageDeletionTask.updateMany({
-        where: { id: task.id, completedAt: null },
+        where: {
+          id: task.id,
+          completedAt: null,
+          claimOwner: task.claimOwner,
+        },
         data: {
           completedAt: new Date(),
           lastError: null,
+          claimOwner: null,
+          claimExpiresAt: null,
         },
       });
     } catch (err) {
-      const nextAttempts = task.attempts + 1;
-      const nextRetryAt = new Date(Date.now() + computeBackoffMs(nextAttempts));
-      await prisma.storageDeletionTask.update({
-        where: { id: task.id },
-        data: {
-          attempts: nextAttempts,
-          lastError: toSafeErrorMessage(err),
-          nextRetryAt,
-        },
-      });
+      const nextRetryAt = new Date(Date.now() + computeBackoffMs(task.attempts + 1));
+      try {
+        await prisma.storageDeletionTask.updateMany({
+          where: {
+            id: task.id,
+            completedAt: null,
+            claimOwner: task.claimOwner,
+          },
+          data: {
+            attempts: { increment: 1 },
+            lastError: sanitizeErrorForLog(err),
+            nextRetryAt,
+            claimOwner: null,
+            claimExpiresAt: null,
+          },
+        });
+      } catch (updateErr) {
+        if (!isRecordNotFoundError(updateErr)) {
+          throw updateErr;
+        }
+      }
     }
   }
 
-  const remaining = await prisma.storageDeletionTask.count({
-    where: { documentId, completedAt: null },
-  });
+  const now = new Date();
+  const [remaining, activeClaimCount] = await Promise.all([
+    prisma.storageDeletionTask.count({
+      where: { documentId, completedAt: null },
+    }),
+    prisma.storageDeletionTask.count({
+      where: {
+        documentId,
+        completedAt: null,
+        claimExpiresAt: { gt: now },
+      },
+    }),
+  ]);
 
   if (remaining === 0) {
     const purged = await finalizePurgeDeletedDocument(prisma, storage, documentId, userId);
-    return { remaining: 0, purged };
+    return { remaining: 0, activeClaimCount: 0, purged };
   }
 
-  return { remaining, purged: false };
+  return { remaining, activeClaimCount, purged: false };
 }
 
 /**
  * Three-phase permanent document deletion:
  * 1. Tombstone Document (DELETED) & persist decoupled StorageDeletionTask rows in a locked transaction.
- * 2. Delete all physical files for all versions (ENOENT treated idempotently).
+ * 2. Claim & delete physical files via PostgreSQL FOR UPDATE SKIP LOCKED + claim leases (ENOENT idempotent).
  * 3. Cascade-delete DB records (marking affected assistant messages) ONLY once pending tasks == 0.
  */
 export async function deleteOwnedDocument(
@@ -133,6 +223,8 @@ export async function deleteOwnedDocument(
   documentId: string,
   userId: string,
 ): Promise<{ deleted: true; id: string }> {
+  let alreadyTombstoned = false;
+
   await prisma.$transaction(async (tx) => {
     const lockedDocs = await tx.$queryRaw<
       Array<{ id: string; status: string; deleted_at: Date | null }>
@@ -151,6 +243,12 @@ export async function deleteOwnedDocument(
       if (existingTasks === 0) {
         throw notFound('Document not found.');
       }
+      alreadyTombstoned = true;
+      return;
+    }
+
+    if (doc.status === 'DELETED' && doc.deleted_at !== null) {
+      alreadyTombstoned = true;
       return;
     }
 
@@ -159,29 +257,27 @@ export async function deleteOwnedDocument(
       select: { storageKey: true },
     });
 
-    if (doc.status !== 'DELETED' || doc.deleted_at === null) {
-      await tx.document.update({
-        where: { id: documentId },
-        data: {
-          status: 'DELETED',
-          deletedAt: new Date(),
-          activeVersionId: null,
-        },
-      });
+    await tx.document.update({
+      where: { id: documentId },
+      data: {
+        status: 'DELETED',
+        deletedAt: new Date(),
+        activeVersionId: null,
+      },
+    });
 
-      await tx.documentVersion.updateMany({
-        where: {
-          documentId,
-          processingStatus: { in: ['PENDING', 'PROCESSING'] },
-        },
-        data: {
-          processingStatus: 'FAILED',
-          errorMessage: 'Document was deleted.',
-          leaseOwner: null,
-          leaseExpiresAt: null,
-        },
-      });
-    }
+    await tx.documentVersion.updateMany({
+      where: {
+        documentId,
+        processingStatus: { in: ['PENDING', 'PROCESSING'] },
+      },
+      data: {
+        processingStatus: 'FAILED',
+        errorMessage: 'Document was deleted.',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      },
+    });
 
     for (const version of versions) {
       await tx.$executeRaw`
@@ -192,14 +288,27 @@ export async function deleteOwnedDocument(
     }
   });
 
-  const { remaining } = await processDocumentDeletionTasks(prisma, storage, documentId, userId);
+  let outcome = await processDocumentDeletionTasks(prisma, storage, documentId, userId, {
+    forceDirect: true,
+  });
 
-  if (remaining > 0) {
+  // If a concurrent DELETE or reconciler holds an active claim lease, wait briefly for it to finish.
+  if (outcome.remaining > 0 && outcome.activeClaimCount > 0) {
+    const deadline = Date.now() + CONCURRENT_WAIT_TIMEOUT_MS;
+    while (outcome.remaining > 0 && outcome.activeClaimCount > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, CONCURRENT_WAIT_POLL_MS));
+      outcome = await processDocumentDeletionTasks(prisma, storage, documentId, userId, {
+        forceDirect: true,
+      });
+    }
+  }
+
+  if (outcome.remaining > 0) {
     throw new AppError(
       500,
       'PARTIAL_DELETION_FAILED',
       'Document was removed from your workspace, but stored file deletion failed and is queued for retry.',
-      { remainingFiles: remaining },
+      { remainingFiles: outcome.remaining, alreadyTombstoned },
     );
   }
 

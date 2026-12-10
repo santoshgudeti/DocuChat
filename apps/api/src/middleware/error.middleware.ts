@@ -2,7 +2,7 @@ import type { ErrorRequestHandler } from 'express';
 import type { ApiErrorResponse } from '@docuchat/shared';
 import multer from 'multer';
 import { ZodError } from 'zod';
-import { AppError } from '../utils/errors.js';
+import { AppError, sanitizeErrorForLog } from '../utils/errors.js';
 
 export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   if (err instanceof AppError) {
@@ -81,8 +81,7 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
     return;
   }
 
-  const safeMessage = err instanceof Error ? err.message : 'Unknown error';
-  console.error('Unhandled API error:', safeMessage);
+  console.error('Unhandled API error:', sanitizeErrorForLog(err));
 
   const body: ApiErrorResponse = {
     error: {
