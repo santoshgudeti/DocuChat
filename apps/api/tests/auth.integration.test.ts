@@ -48,6 +48,7 @@ function extractSessionCookie(setCookieHeader: string[] | string | undefined): s
 }
 
 async function resetTestDatabase() {
+  await prisma.storageDeletionTask.deleteMany();
   await prisma.messageSource.deleteMany();
   await prisma.message.deleteMany();
   await prisma.conversation.deleteMany();

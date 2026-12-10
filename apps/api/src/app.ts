@@ -11,23 +11,29 @@ import { createCsrfMiddleware } from './middleware/csrf.middleware.js';
 import { errorHandler } from './middleware/error.middleware.js';
 import { createAuthRouter } from './routes/auth.routes.js';
 import { createDocumentsRouter } from './routes/documents.routes.js';
+import {
+  createLocalStorageBackend,
+  type StorageBackend,
+} from './services/storage/local-storage.service.js';
 
 export interface RateLimitOptions {
   enabled?: boolean;
   windowMs?: number;
   registerMax?: number;
   loginMax?: number;
+  uploadMax?: number;
 }
 
 export interface CreateAppOptions {
   prisma: PrismaClient;
   env: AppEnv;
   rateLimit?: RateLimitOptions;
+  storage?: StorageBackend;
 }
 
 const noopMiddleware: RequestHandler = (_req, _res, next) => next();
 
-function createAuthEndpointLimiter(windowMs: number, max: number, message: string): RequestHandler {
+function createEndpointLimiter(windowMs: number, max: number, message: string): RequestHandler {
   return rateLimit({
     windowMs,
     max,
@@ -42,7 +48,12 @@ function createAuthEndpointLimiter(windowMs: number, max: number, message: strin
   });
 }
 
-export function createApp({ prisma, env, rateLimit: rateLimitOptions }: CreateAppOptions): Express {
+export function createApp({
+  prisma,
+  env,
+  rateLimit: rateLimitOptions,
+  storage: customStorage,
+}: CreateAppOptions): Express {
   const app = express();
 
   app.set('trust proxy', env.TRUST_PROXY);
@@ -66,9 +77,10 @@ export function createApp({ prisma, env, rateLimit: rateLimitOptions }: CreateAp
   const windowMs = rateLimitOptions?.windowMs ?? 15 * 60 * 1000;
   const registerMax = rateLimitOptions?.registerMax ?? 10;
   const loginMax = rateLimitOptions?.loginMax ?? 20;
+  const uploadMax = rateLimitOptions?.uploadMax ?? 30;
 
   const registerRateLimiter = rateLimitEnabled
-    ? createAuthEndpointLimiter(
+    ? createEndpointLimiter(
         windowMs,
         registerMax,
         'Too many registration attempts. Please try again later.',
@@ -76,10 +88,18 @@ export function createApp({ prisma, env, rateLimit: rateLimitOptions }: CreateAp
     : noopMiddleware;
 
   const loginRateLimiter = rateLimitEnabled
-    ? createAuthEndpointLimiter(
+    ? createEndpointLimiter(
         windowMs,
         loginMax,
         'Too many login attempts. Please try again later.',
+      )
+    : noopMiddleware;
+
+  const uploadRateLimiter = rateLimitEnabled
+    ? createEndpointLimiter(
+        windowMs,
+        uploadMax,
+        'Too many upload requests. Please try again later.',
       )
     : noopMiddleware;
 
@@ -88,6 +108,8 @@ export function createApp({ prisma, env, rateLimit: rateLimitOptions }: CreateAp
     sessionSecret: env.SESSION_TOKEN_SECRET,
     nodeEnv: env.NODE_ENV,
   });
+
+  const storage = customStorage ?? createLocalStorageBackend(env.STORAGE_ROOT);
 
   app.get('/health', async (_req, res) => {
     let database: 'ok' | 'error' = 'ok';
@@ -126,6 +148,12 @@ export function createApp({ prisma, env, rateLimit: rateLimitOptions }: CreateAp
     createDocumentsRouter({
       prisma,
       requireAuth,
+      uploadRateLimiter,
+      storage,
+      storageRoot: env.STORAGE_ROOT,
+      maxUploadBytes: env.MAX_UPLOAD_BYTES,
+      maxGlobalQueued: env.INGEST_MAX_GLOBAL_QUEUED,
+      maxUserOutstanding: env.INGEST_MAX_USER_OUTSTANDING,
     }),
   );
 

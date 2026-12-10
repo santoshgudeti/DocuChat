@@ -1,5 +1,6 @@
 import type { ErrorRequestHandler } from 'express';
 import type { ApiErrorResponse } from '@docuchat/shared';
+import multer from 'multer';
 import { ZodError } from 'zod';
 import { AppError } from '../utils/errors.js';
 
@@ -13,6 +14,28 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
       },
     };
     res.status(err.statusCode).json(body);
+    return;
+  }
+
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      const body: ApiErrorResponse = {
+        error: {
+          code: 'FILE_TOO_LARGE',
+          message: 'Uploaded file exceeds the maximum allowed size.',
+        },
+      };
+      res.status(413).json(body);
+      return;
+    }
+
+    const body: ApiErrorResponse = {
+      error: {
+        code: 'INVALID_UPLOAD',
+        message: err.message || 'Invalid multipart file upload.',
+      },
+    };
+    res.status(400).json(body);
     return;
   }
 
@@ -39,6 +62,22 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
       },
     };
     res.status(400).json(body);
+    return;
+  }
+
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: string }).code === 'ENOENT'
+  ) {
+    const body: ApiErrorResponse = {
+      error: {
+        code: 'NOT_FOUND',
+        message: 'Stored file not found.',
+      },
+    };
+    res.status(404).json(body);
     return;
   }
 

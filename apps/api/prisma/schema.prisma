@@ -81,12 +81,20 @@ model DocumentVersion {
   id                String           @id @default(uuid()) @db.Uuid
   documentId        String           @map("document_id") @db.Uuid
   versionNumber     Int              @map("version_number")
+  originalFilename  String           @map("original_filename")
+  mimeType          String           @map("mime_type")
+  fileSize          Int              @map("file_size")
   storageKey        String           @unique @map("storage_key")
   contentHash       String           @map("content_hash")
   processingStatus  ProcessingStatus @default(PENDING) @map("processing_status")
   errorMessage      String?          @map("error_message")
   pageCount         Int?             @map("page_count")
   summary           String?
+  startedAt         DateTime?        @map("started_at")
+  heartbeatAt       DateTime?        @map("heartbeat_at")
+  leaseOwner        String?          @map("lease_owner")
+  leaseExpiresAt    DateTime?        @map("lease_expires_at")
+  attemptCount      Int              @default(0) @map("attempt_count")
   createdAt         DateTime         @default(now()) @map("created_at")
   processedAt       DateTime?        @map("processed_at")
   document          Document         @relation("DocumentVersions", fields: [documentId], references: [id], onDelete: Cascade)
@@ -96,6 +104,7 @@ model DocumentVersion {
   @@unique([documentId, versionNumber])
   @@unique([documentId, id])
   @@index([documentId, processingStatus])
+  @@index([processingStatus, leaseExpiresAt, createdAt], map: "document_versions_queue_lease_idx")
   @@map("document_versions")
 }
 
@@ -117,6 +126,22 @@ model DocumentChunk {
   @@map("document_chunks")
 }
 
+model StorageDeletionTask {
+  id          String    @id @default(uuid()) @db.Uuid
+  documentId  String    @map("document_id") @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  storageKey  String    @unique @map("storage_key")
+  attempts    Int       @default(0)
+  lastError   String?   @map("last_error")
+  completedAt DateTime? @map("completed_at")
+  nextRetryAt DateTime  @default(now()) @map("next_retry_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([completedAt, nextRetryAt])
+  @@index([documentId, completedAt])
+  @@map("storage_deletion_tasks")
+}
+
 model Conversation {
   id        String    @id @default(uuid()) @db.Uuid
   userId    String    @map("user_id") @db.Uuid
@@ -131,13 +156,14 @@ model Conversation {
 }
 
 model Message {
-  id             String          @id @default(uuid()) @db.Uuid
-  conversationId String          @map("conversation_id") @db.Uuid
-  role           MessageRole
-  content        String
-  createdAt      DateTime        @default(now()) @map("created_at")
-  conversation   Conversation    @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  sources        MessageSource[]
+  id                String          @id @default(uuid()) @db.Uuid
+  conversationId    String          @map("conversation_id") @db.Uuid
+  role              MessageRole
+  content           String
+  hasDeletedSources Boolean         @default(false) @map("has_deleted_sources")
+  createdAt         DateTime        @default(now()) @map("created_at")
+  conversation      Conversation    @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sources           MessageSource[]
 
   @@index([conversationId, createdAt])
   @@map("messages")

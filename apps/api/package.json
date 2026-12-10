@@ -25,12 +25,14 @@
     "express": "^5.1.0",
     "express-rate-limit": "^8.7.6",
     "helmet": "^8.1.0",
+    "multer": "^2.5.0",
     "zod": "^4.1.12"
   },
   "devDependencies": {
     "@types/cookie-parser": "^1.4.10",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.3",
+    "@types/multer": "^2.3.0",
     "@types/node": "^22.15.30",
     "@types/supertest": "^6.0.3",
     "prisma": "^6.19.3",

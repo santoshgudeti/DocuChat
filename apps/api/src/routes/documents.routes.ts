@@ -1,38 +1,168 @@
-import { Router, type RequestHandler } from 'express';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { PrismaClient } from '@prisma/client';
+import { Router, type RequestHandler } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
+import { deleteOwnedDocument } from '../services/deletion.service.js';
 import {
-  listOwnedDocuments,
-  requireOwnedDocument,
-  toDocumentSummaryDto,
-} from '../services/ownership.service.js';
+  createDocumentWithInitialVersion,
+  createReplacementVersion,
+  getOwnedDocumentDetail,
+  getOwnedDocumentVersionForDownload,
+  listOwnedDocumentVersions,
+  listOwnedDocumentsWithStatus,
+} from '../services/documents.service.js';
+import {
+  TEMP_DIR_NAME,
+  resolveStoragePath,
+  safeUnlinkPath,
+  sanitizeOriginalFilename,
+  type StorageBackend,
+} from '../services/storage/local-storage.service.js';
+import { badRequest } from '../utils/errors.js';
 
-const idParamSchema = z.object({
+const docIdParamSchema = z.object({
   id: z.string().uuid('Invalid document ID.'),
+});
+
+const versionParamsSchema = z.object({
+  id: z.string().uuid('Invalid document ID.'),
+  versionId: z.string().uuid('Invalid version ID.'),
+});
+
+const uploadBodySchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
 });
 
 export interface DocumentsRouterDeps {
   prisma: PrismaClient;
   requireAuth: RequestHandler;
+  uploadRateLimiter: RequestHandler;
+  storage: StorageBackend;
+  storageRoot: string;
+  maxUploadBytes: number;
+  maxGlobalQueued: number;
+  maxUserOutstanding: number;
 }
 
-/**
- * Read-only ownership-scoped document endpoints for Phase 2 authorization enforcement.
- * Upload, storage, extraction, and deletion arrive in later phases.
- */
 export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
   const router = Router();
   router.use(deps.requireAuth);
 
+  const tmpDir = path.join(path.resolve(deps.storageRoot), TEMP_DIR_NAME);
+  const upload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        fs.mkdir(tmpDir, { recursive: true, mode: 0o700 })
+          .then(() => cb(null, tmpDir))
+          .catch((err) => cb(err as Error, tmpDir));
+      },
+      filename: (_req, _file, cb) => {
+        cb(null, `${randomUUID()}.tmp`);
+      },
+    }),
+    limits: {
+      fileSize: deps.maxUploadBytes,
+      files: 1,
+      fields: 5,
+    },
+  });
+
+  const admissionConfig = {
+    storageRoot: deps.storageRoot,
+    maxUploadBytes: deps.maxUploadBytes,
+    maxGlobalQueued: deps.maxGlobalQueued,
+    maxUserOutstanding: deps.maxUserOutstanding,
+  };
+
+  router.post('/', deps.uploadRateLimiter, upload.single('file'), async (req, res) => {
+    const stagedPath = req.file?.path;
+    try {
+      if (!req.file || !stagedPath) {
+        throw badRequest('A PDF file upload is required.', undefined, 'FILE_REQUIRED');
+      }
+
+      const body = uploadBodySchema.parse(req.body ?? {});
+      const created = await createDocumentWithInitialVersion(deps.prisma, admissionConfig, {
+        userId: req.auth!.user.id,
+        stagedFilePath: stagedPath,
+        originalName: req.file.originalname,
+        title: body.title,
+      });
+
+      res.status(201).json(created);
+    } finally {
+      if (stagedPath) {
+        await safeUnlinkPath(stagedPath).catch(() => undefined);
+      }
+    }
+  });
+
   router.get('/', async (req, res) => {
-    const documents = await listOwnedDocuments(deps.prisma, req.auth!.user.id);
+    const documents = await listOwnedDocumentsWithStatus(deps.prisma, req.auth!.user.id);
     res.status(200).json({ documents });
   });
 
   router.get('/:id', async (req, res) => {
-    const { id } = idParamSchema.parse(req.params);
-    const doc = await requireOwnedDocument(deps.prisma, id, req.auth!.user.id);
-    res.status(200).json({ document: toDocumentSummaryDto(doc) });
+    const { id } = docIdParamSchema.parse(req.params);
+    const document = await getOwnedDocumentDetail(deps.prisma, id, req.auth!.user.id);
+    res.status(200).json({ document });
+  });
+
+  router.get('/:id/versions', async (req, res) => {
+    const { id } = docIdParamSchema.parse(req.params);
+    const versions = await listOwnedDocumentVersions(deps.prisma, id, req.auth!.user.id);
+    res.status(200).json({ versions });
+  });
+
+  router.post('/:id/versions', deps.uploadRateLimiter, upload.single('file'), async (req, res) => {
+    const stagedPath = req.file?.path;
+    try {
+      const { id } = docIdParamSchema.parse(req.params);
+      if (!req.file || !stagedPath) {
+        throw badRequest('A PDF file upload is required.', undefined, 'FILE_REQUIRED');
+      }
+
+      const result = await createReplacementVersion(deps.prisma, admissionConfig, {
+        userId: req.auth!.user.id,
+        documentId: id,
+        stagedFilePath: stagedPath,
+        originalName: req.file.originalname,
+      });
+
+      res.status(202).json(result);
+    } finally {
+      if (stagedPath) {
+        await safeUnlinkPath(stagedPath).catch(() => undefined);
+      }
+    }
+  });
+
+  router.get('/:id/versions/:versionId/file', async (req, res) => {
+    const { id, versionId } = versionParamsSchema.parse(req.params);
+    const version = await getOwnedDocumentVersionForDownload(
+      deps.prisma,
+      id,
+      versionId,
+      req.auth!.user.id,
+    );
+
+    const filePath = resolveStoragePath(deps.storageRoot, version.storageKey);
+    await fs.access(filePath);
+
+    const safeDownloadName = sanitizeOriginalFilename(version.originalFilename);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
+    res.sendFile(filePath);
+  });
+
+  router.delete('/:id', async (req, res) => {
+    const { id } = docIdParamSchema.parse(req.params);
+    const result = await deleteOwnedDocument(deps.prisma, deps.storage, id, req.auth!.user.id);
+    res.status(200).json(result);
   });
 
   return router;

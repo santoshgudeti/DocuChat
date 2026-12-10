@@ -1,8 +1,11 @@
 import './load-env.js';
 import { isIP } from 'node:net';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
 const NAMED_TRUST_PROXIES = new Set(['loopback', 'linklocal', 'uniquelocal']);
+const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 export type TrustProxySetting = boolean | number | string;
 
@@ -59,6 +62,13 @@ const trustProxySchema = z
     return parsed;
   });
 
+const storageRootSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .default('./storage')
+  .transform((raw) => (isAbsolute(raw) ? resolve(raw) : resolve(projectRoot, raw)));
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
@@ -76,6 +86,10 @@ const envSchema = z.object({
   API_BASE_URL: z.string().url().default('http://localhost:4000'),
   WEB_ORIGIN: z.string().url().default('http://localhost:3000'),
   TRUST_PROXY: trustProxySchema,
+  STORAGE_ROOT: storageRootSchema,
+  MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(104_857_600).default(26_214_400),
+  INGEST_MAX_GLOBAL_QUEUED: z.coerce.number().int().positive().max(500).default(20),
+  INGEST_MAX_USER_OUTSTANDING: z.coerce.number().int().positive().max(50).default(3),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

@@ -34,6 +34,7 @@ function makeTestEnv(overrides: Record<string, string> = {}) {
 const prisma = createPrismaClient(testDatabaseUrl);
 
 async function resetTestDatabase() {
+  await prisma.storageDeletionTask.deleteMany();
   await prisma.messageSource.deleteMany();
   await prisma.message.deleteMany();
   await prisma.conversation.deleteMany();
@@ -365,6 +366,9 @@ describe('Phase 2.1 Security & Database Integrity Fixes', () => {
         data: {
           documentId: docA.id,
           versionNumber: 1,
+          originalFilename: 'a.pdf',
+          mimeType: 'application/pdf',
+          fileSize: 100,
           storageKey: `key-${docA.id}-v1`,
           contentHash: 'hash-a1',
         },
@@ -374,6 +378,9 @@ describe('Phase 2.1 Security & Database Integrity Fixes', () => {
         data: {
           documentId: docB.id,
           versionNumber: 1,
+          originalFilename: 'b.pdf',
+          mimeType: 'application/pdf',
+          fileSize: 200,
           storageKey: `key-${docB.id}-v1`,
           contentHash: 'hash-b1',
         },
