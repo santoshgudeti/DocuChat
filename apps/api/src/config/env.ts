@@ -76,7 +76,9 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_GENERATION_MODEL: z.string().min(1).default('gemini-2.5-flash'),
   GEMINI_EMBEDDING_MODEL: z.string().min(1).default('gemini-embedding-001'),
-  GEMINI_EMBEDDING_DIMENSIONS: z.coerce.number().int().positive().default(768),
+  GEMINI_EMBEDDING_DIMENSIONS: z.coerce.number().int().positive().max(3072).default(768),
+  GEMINI_EMBEDDING_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(50),
+  GEMINI_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(30_000),
   SESSION_TOKEN_SECRET: z
     .string()
     .min(32, 'SESSION_TOKEN_SECRET must be configured with at least 32 characters'),

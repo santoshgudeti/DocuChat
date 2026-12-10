@@ -6,14 +6,14 @@ import { GoogleGenAI } from '@google/genai';
  * has configured a key. AI routes must call this only after configuration
  * has been checked; the key is never sent to the browser.
  */
-export function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+export function getGeminiClient(apiKey = process.env.GEMINI_API_KEY): GoogleGenAI {
+  const trimmed = apiKey?.trim();
 
-  if (!apiKey) {
+  if (!trimmed) {
     throw new Error('GEMINI_API_KEY is not configured. Add it to the server .env file.');
   }
 
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({ apiKey: trimmed });
 }
 
 export const geminiModels = {
