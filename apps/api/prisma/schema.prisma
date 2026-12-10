@@ -95,6 +95,7 @@ model DocumentVersion {
   leaseOwner        String?          @map("lease_owner")
   leaseExpiresAt    DateTime?        @map("lease_expires_at")
   attemptCount      Int              @default(0) @map("attempt_count")
+  nextRetryAt       DateTime         @default(now()) @map("next_retry_at")
   createdAt         DateTime         @default(now()) @map("created_at")
   processedAt       DateTime?        @map("processed_at")
   document          Document         @relation("DocumentVersions", fields: [documentId], references: [id], onDelete: Cascade)
@@ -104,7 +105,7 @@ model DocumentVersion {
   @@unique([documentId, versionNumber])
   @@unique([documentId, id])
   @@index([documentId, processingStatus])
-  @@index([processingStatus, leaseExpiresAt, createdAt], map: "document_versions_queue_lease_idx")
+  @@index([processingStatus, nextRetryAt, leaseExpiresAt, createdAt], map: "document_versions_queue_lease_idx")
   @@map("document_versions")
 }
 

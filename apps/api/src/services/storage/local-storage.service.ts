@@ -16,6 +16,7 @@ export interface StorageUnlinkResult {
 export interface StorageBackend {
   unlinkStorageKey(storageKey: string): Promise<StorageUnlinkResult>;
   removeEmptyDocumentDir(userId: string, documentId: string): Promise<void>;
+  readStorageKeyBytes?: (storageKey: string, maxBytes?: number) => Promise<Uint8Array>;
 }
 
 export interface FileMoveOps {
@@ -214,6 +215,40 @@ export async function removeEmptyDocAndUserDirs(
   await rmdirIfEmptySafe(userDir);
 }
 
+export async function readStorageFileBytes(
+  storageRoot: string,
+  storageKey: string,
+  maxBytes?: number,
+): Promise<Uint8Array> {
+  const targetPath = resolveStoragePath(storageRoot, storageKey);
+  const handle = await fs.open(targetPath, 'r');
+  try {
+    const stat = await handle.stat();
+    if (stat.size <= 0) {
+      throw badRequest('Stored file is empty.', undefined, 'INVALID_FILE_TYPE');
+    }
+    if (maxBytes !== undefined && stat.size > maxBytes) {
+      throw new AppError(
+        413,
+        'FILE_TOO_LARGE',
+        `File exceeds the maximum allowed size of ${maxBytes} bytes.`,
+      );
+    }
+
+    const buffer = await handle.readFile();
+    if (
+      buffer.length < PDF_MAGIC_HEADER.length ||
+      !buffer.subarray(0, PDF_MAGIC_HEADER.length).equals(PDF_MAGIC_HEADER)
+    ) {
+      throw badRequest('Stored file is not a valid PDF document.', undefined, 'INVALID_FILE_TYPE');
+    }
+
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  } finally {
+    await handle.close();
+  }
+}
+
 export function createLocalStorageBackend(storageRoot: string): StorageBackend {
   const canonicalRoot = path.resolve(storageRoot);
 
@@ -225,6 +260,10 @@ export function createLocalStorageBackend(storageRoot: string): StorageBackend {
 
     async removeEmptyDocumentDir(userId: string, documentId: string): Promise<void> {
       await removeEmptyDocAndUserDirs(canonicalRoot, userId, documentId);
+    },
+
+    async readStorageKeyBytes(storageKey: string, maxBytes?: number): Promise<Uint8Array> {
+      return readStorageFileBytes(canonicalRoot, storageKey, maxBytes);
     },
   };
 }

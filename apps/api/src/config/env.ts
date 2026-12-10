@@ -90,6 +90,10 @@ const envSchema = z.object({
   MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(104_857_600).default(26_214_400),
   INGEST_MAX_GLOBAL_QUEUED: z.coerce.number().int().positive().max(500).default(20),
   INGEST_MAX_USER_OUTSTANDING: z.coerce.number().int().positive().max(50).default(3),
+  INGEST_MAX_PAGES: z.coerce.number().int().positive().max(2000).default(250),
+  INGEST_MAX_CHUNKS: z.coerce.number().int().positive().max(10_000).default(1500),
+  INGEST_MAX_EXTRACTED_CHARS: z.coerce.number().int().positive().max(20_000_000).default(2_000_000),
+  INGEST_JOB_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600_000).default(120_000),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;
