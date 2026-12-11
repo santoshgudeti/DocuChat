@@ -9,8 +9,9 @@ import type {
   DocumentVersionDto,
   UserDto,
 } from '@docuchat/shared';
+import { buildApiUrl, resolveApiBaseUrl } from './proxy-config';
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000';
+const API_BASE_URL = resolveApiBaseUrl(process.env.NEXT_PUBLIC_API_BASE_URL);
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -40,7 +41,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
     headers.set('X-CSRF-Protection', '1');
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(buildApiUrl(path, API_BASE_URL), {
     ...init,
     method,
     headers,
@@ -171,7 +172,7 @@ export async function downloadDocumentVersion(
   fallbackFilename = 'document.pdf',
 ): Promise<void> {
   const response = await fetch(
-    `${API_BASE_URL}/documents/${documentId}/versions/${versionId}/file`,
+    buildApiUrl(`/documents/${documentId}/versions/${versionId}/file`, API_BASE_URL),
     {
       method: 'GET',
       credentials: 'include',
