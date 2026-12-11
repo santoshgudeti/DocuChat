@@ -2,6 +2,7 @@ import { sanitizeErrorForLog } from '../../utils/errors.js';
 import { geminiModels, getGeminiClient } from '../ai/gemini.client.js';
 
 export const DEFAULT_EMBEDDING_TASK_TYPE = 'RETRIEVAL_DOCUMENT';
+export const QUERY_EMBEDDING_TASK_TYPE = 'RETRIEVAL_QUERY';
 export const DEFAULT_EMBEDDING_BATCH_SIZE = 50;
 export const MAX_EMBEDDING_BATCH_SIZE = 100;
 export const DEFAULT_EMBEDDING_TIMEOUT_MS = 30_000;
@@ -37,6 +38,11 @@ export interface EmbeddingProvider {
   readonly model: string;
   readonly dimensions: number;
   embedDocuments(texts: ReadonlyArray<string>, options?: EmbedDocumentsOptions): Promise<number[][]>;
+  embedQuery?(queryText: string, options?: EmbedDocumentsOptions): Promise<number[]>;
+}
+
+export interface QueryEmbeddingProvider extends EmbeddingProvider {
+  embedQuery(queryText: string, options?: EmbedDocumentsOptions): Promise<number[]>;
 }
 
 export interface GeminiModelsApiLike {
@@ -250,7 +256,7 @@ export function classifyEmbeddingError(
 /**
  * Generates normalized document chunk embeddings via @google/genai (gemini-embedding-001, 768-d, RETRIEVAL_DOCUMENT).
  */
-export class GeminiEmbeddingProvider implements EmbeddingProvider {
+export class GeminiEmbeddingProvider implements QueryEmbeddingProvider {
   readonly model: string;
   readonly dimensions: number;
   readonly batchSize: number;
@@ -332,16 +338,54 @@ export class GeminiEmbeddingProvider implements EmbeddingProvider {
       }
 
       const batch = texts.slice(start, start + this.batchSize);
-      const batchVectors = await this.embedSingleBatch(client, batch, options.signal);
+      const batchVectors = await this.embedSingleBatch(
+        client,
+        batch,
+        DEFAULT_EMBEDDING_TASK_TYPE,
+        options.signal,
+      );
       vectors.push(...batchVectors);
     }
 
     return vectors;
   }
 
+  async embedQuery(
+    queryText: string,
+    options: EmbedDocumentsOptions = {},
+  ): Promise<number[]> {
+    if (options.signal?.aborted) {
+      throw new EmbeddingError('EMBEDDING_ABORTED', 'Embedding request was aborted.', false);
+    }
+
+    if (typeof queryText !== 'string' || queryText.trim().length === 0) {
+      throw new EmbeddingError(
+        'EMBEDDING_INVALID_CONFIG',
+        'Cannot generate query embedding for empty input.',
+        false,
+      );
+    }
+
+    let client: GeminiClientLike;
+    try {
+      client = this.clientFactory();
+    } catch (err) {
+      throw classifyEmbeddingError(err);
+    }
+
+    const vectors = await this.embedSingleBatch(
+      client,
+      [queryText.trim()],
+      QUERY_EMBEDDING_TASK_TYPE,
+      options.signal,
+    );
+    return vectors[0]!;
+  }
+
   private async embedSingleBatch(
     client: GeminiClientLike,
     batch: string[],
+    taskType: string,
     externalSignal?: AbortSignal,
   ): Promise<number[][]> {
     const batchController = new AbortController();
@@ -363,7 +407,7 @@ export class GeminiEmbeddingProvider implements EmbeddingProvider {
         model: this.model,
         contents: batch,
         config: {
-          taskType: DEFAULT_EMBEDDING_TASK_TYPE,
+          taskType,
           outputDimensionality: this.dimensions,
           abortSignal: batchController.signal,
           httpOptions: { timeout: this.requestTimeoutMs },
