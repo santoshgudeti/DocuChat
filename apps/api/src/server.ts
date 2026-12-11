@@ -1,6 +1,6 @@
 import './config/load-env.js';
 import { createApp } from './app.js';
-import { env } from './config/env.js';
+import { DEFAULT_API_HOST, env, resolveApiListenPort } from './config/env.js';
 import { prisma } from './db/prisma.js';
 import { createServerLifecycle } from './lifecycle.js';
 import { GeminiEmbeddingProvider } from './services/ingestion/embedding.service.js';
@@ -11,6 +11,8 @@ import {
   createLocalStorageBackend,
   ensureStorageDirectories,
 } from './services/storage/local-storage.service.js';
+
+import { sanitizeErrorForLog } from './utils/errors.js';
 
 const storage = createLocalStorageBackend(env.STORAGE_ROOT);
 
@@ -56,8 +58,14 @@ const app = createApp({
   onDocumentQueued: () => ingestionWorker.notifyNewJob(),
 });
 
-const server = app.listen(env.API_PORT, () => {
-  console.log(`DocuChat API listening on http://localhost:${env.API_PORT}`);
+const listenPort = resolveApiListenPort(env);
+const server = app.listen(listenPort, DEFAULT_API_HOST, () => {
+  console.log(`DocuChat API listening on http://${DEFAULT_API_HOST}:${listenPort}`);
+});
+
+server.on('error', (err) => {
+  console.error('DocuChat API server error:', sanitizeErrorForLog(err));
+  process.exit(1);
 });
 
 const lifecycle = createServerLifecycle({
@@ -72,7 +80,13 @@ lifecycle.start();
 
 function handleSignal(signal: string): void {
   console.log(`Received ${signal}, shutting down DocuChat API...`);
-  void lifecycle.shutdown(signal).then(() => process.exit(0));
+  void lifecycle.shutdown(signal).then(
+    () => process.exit(0),
+    (err) => {
+      console.error('Error during DocuChat API shutdown:', sanitizeErrorForLog(err));
+      process.exit(1);
+    },
+  );
 }
 
 process.on('SIGINT', () => handleSignal('SIGINT'));

@@ -72,6 +72,7 @@ export function createApp({
 }: CreateAppOptions): Express {
   const app = express();
 
+  app.disable('x-powered-by');
   app.set('trust proxy', env.TRUST_PROXY);
   app.use(helmet());
   app.use(
@@ -170,8 +171,14 @@ export function createApp({
     res.status(database === 'ok' ? 200 : 503).json(payload);
   });
 
+  const noStorePrivateResponses: RequestHandler = (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  };
+
   app.use(
     '/auth',
+    noStorePrivateResponses,
     createAuthRouter({
       prisma,
       requireAuth,
@@ -186,6 +193,7 @@ export function createApp({
 
   app.use(
     '/documents',
+    noStorePrivateResponses,
     createDocumentsRouter({
       prisma,
       requireAuth,
@@ -201,6 +209,7 @@ export function createApp({
 
   app.use(
     '/conversations',
+    noStorePrivateResponses,
     createConversationsRouter({
       prisma,
       requireAuth,

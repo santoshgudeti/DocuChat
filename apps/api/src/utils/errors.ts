@@ -43,6 +43,9 @@ export function sanitizeErrorForLog(err: unknown): string {
 
   const errno = err as NodeJS.ErrnoException;
   const redactedMessage = err.message
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^:\s/@]+):([^@\s/]+)@/gi, '$1<redacted>@')
+    .replace(/([?&](?:key|api_key|token|secret|password)=)[^&\s'"]+/gi, '$1<redacted>')
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, '<redacted-key>')
     .replace(/[A-Za-z]:\\[^\s'",;)]+/g, '<path>')
     .replace(/(^|\s)\/[^\s'",;)]+/g, '$1<path>')
     .trim();
