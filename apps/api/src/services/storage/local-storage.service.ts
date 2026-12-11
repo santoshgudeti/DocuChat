@@ -14,6 +14,7 @@ export interface StorageUnlinkResult {
 }
 
 export interface StorageBackend {
+  storeStagedFile?: (stagedFilePath: string, storageKey: string) => Promise<void>;
   unlinkStorageKey(storageKey: string): Promise<StorageUnlinkResult>;
   removeEmptyDocumentDir(userId: string, documentId: string): Promise<void>;
   readStorageKeyBytes?: (storageKey: string, maxBytes?: number) => Promise<Uint8Array>;
@@ -52,13 +53,9 @@ export async function ensureStorageDirectories(storageRoot: string): Promise<voi
 }
 
 /**
- * Resolves a storage key strictly inside storageRoot, blocking path traversal and malformed keys.
- *
- * Security assumptions:
- * - STORAGE_ROOT resides outside public web directories with owner-only permissions (0o700).
- * - Storage keys are server-generated UUID paths, so users cannot plant symlinks inside STORAGE_ROOT.
+ * Validates that a relative storage key has no traversal, absolute prefix, or backslash segments.
  */
-export function resolveStoragePath(storageRoot: string, storageKey: string): string {
+export function validateStorageKeySegments(storageKey: string): string[] {
   if (!storageKey || storageKey.includes('\0') || storageKey.includes('\\')) {
     throw badRequest('Invalid storage key.', undefined, 'INVALID_STORAGE_PATH');
   }
@@ -70,6 +67,19 @@ export function resolveStoragePath(storageRoot: string, storageKey: string): str
   if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
     throw badRequest('Invalid storage key.', undefined, 'INVALID_STORAGE_PATH');
   }
+
+  return segments;
+}
+
+/**
+ * Resolves a storage key strictly inside storageRoot, blocking path traversal and malformed keys.
+ *
+ * Security assumptions:
+ * - STORAGE_ROOT resides outside public web directories with owner-only permissions (0o700).
+ * - Storage keys are server-generated UUID paths, so users cannot plant symlinks inside STORAGE_ROOT.
+ */
+export function resolveStoragePath(storageRoot: string, storageKey: string): string {
+  const segments = validateStorageKeySegments(storageKey);
 
   const canonicalRoot = path.resolve(storageRoot);
   const resolved = path.resolve(canonicalRoot, ...segments);
@@ -215,6 +225,30 @@ export async function removeEmptyDocAndUserDirs(
   await rmdirIfEmptySafe(userDir);
 }
 
+/**
+ * Validates loaded PDF bytes against non-empty size bounds and the %PDF- magic header.
+ */
+export function assertValidPdfBuffer(bytes: Uint8Array, maxBytes?: number): void {
+  if (bytes.byteLength <= 0) {
+    throw badRequest('Stored file is empty.', undefined, 'INVALID_FILE_TYPE');
+  }
+  if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+    throw new AppError(
+      413,
+      'FILE_TOO_LARGE',
+      `File exceeds the maximum allowed size of ${maxBytes} bytes.`,
+    );
+  }
+  if (bytes.byteLength < PDF_MAGIC_HEADER.length) {
+    throw badRequest('Stored file is not a valid PDF document.', undefined, 'INVALID_FILE_TYPE');
+  }
+  for (let i = 0; i < PDF_MAGIC_HEADER.length; i += 1) {
+    if (bytes[i] !== PDF_MAGIC_HEADER[i]) {
+      throw badRequest('Stored file is not a valid PDF document.', undefined, 'INVALID_FILE_TYPE');
+    }
+  }
+}
+
 export async function readStorageFileBytes(
   storageRoot: string,
   storageKey: string,
@@ -236,14 +270,9 @@ export async function readStorageFileBytes(
     }
 
     const buffer = await handle.readFile();
-    if (
-      buffer.length < PDF_MAGIC_HEADER.length ||
-      !buffer.subarray(0, PDF_MAGIC_HEADER.length).equals(PDF_MAGIC_HEADER)
-    ) {
-      throw badRequest('Stored file is not a valid PDF document.', undefined, 'INVALID_FILE_TYPE');
-    }
-
-    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    assertValidPdfBuffer(bytes, maxBytes);
+    return bytes;
   } finally {
     await handle.close();
   }
@@ -253,6 +282,10 @@ export function createLocalStorageBackend(storageRoot: string): StorageBackend {
   const canonicalRoot = path.resolve(storageRoot);
 
   return {
+    async storeStagedFile(stagedFilePath: string, storageKey: string): Promise<void> {
+      await moveStagedFileToPermanent(stagedFilePath, canonicalRoot, storageKey);
+    },
+
     async unlinkStorageKey(storageKey: string): Promise<StorageUnlinkResult> {
       const target = resolveStoragePath(canonicalRoot, storageKey);
       return safeUnlinkPath(target);

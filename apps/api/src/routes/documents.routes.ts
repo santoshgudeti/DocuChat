@@ -104,6 +104,7 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
   };
 
   const admissionConfig = {
+    storage: deps.storage,
     storageRoot: deps.storageRoot,
     maxUploadBytes: deps.maxUploadBytes,
     maxGlobalQueued: deps.maxGlobalQueued,
@@ -186,13 +187,21 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
       req.auth!.user.id,
     );
 
-    const filePath = resolveStoragePath(deps.storageRoot, version.storageKey);
-    await fs.access(filePath);
-
     const safeDownloadName = sanitizeOriginalFilename(version.originalFilename);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+
+    if (deps.storage.readStorageKeyBytes) {
+      const fileBytes = await deps.storage.readStorageKeyBytes(version.storageKey);
+      res.setHeader('Content-Length', String(fileBytes.byteLength));
+      res.status(200).send(Buffer.from(fileBytes));
+      return;
+    }
+
+    const filePath = resolveStoragePath(deps.storageRoot, version.storageKey);
+    await fs.access(filePath);
     res.sendFile(filePath);
   });
 

@@ -6,19 +6,50 @@ import {
   buildVersionStorageKey,
   moveStagedFileToPermanent,
   removeEmptyDocAndUserDirs,
+  resolveStoragePath,
   safeUnlinkPath,
   sanitizeOriginalFilename,
   validateAndHashPdfFile,
+  type StorageBackend,
 } from './storage/local-storage.service.js';
 
 // Fixed 64-bit integer advisory lock key serializing global queue admission across users.
 export const INGEST_ADMISSION_LOCK_KEY = 73910421;
 
 export interface UploadAdmissionConfig {
+  storage?: StorageBackend;
   storageRoot: string;
   maxUploadBytes: number;
   maxGlobalQueued: number;
   maxUserOutstanding: number;
+}
+
+async function persistStagedUpload(
+  config: UploadAdmissionConfig,
+  stagedFilePath: string,
+  storageKey: string,
+): Promise<void> {
+  if (config.storage?.storeStagedFile) {
+    await config.storage.storeStagedFile(stagedFilePath, storageKey);
+    return;
+  }
+  await moveStagedFileToPermanent(stagedFilePath, config.storageRoot, storageKey);
+}
+
+async function cleanupFailedUpload(
+  config: UploadAdmissionConfig,
+  userId: string,
+  documentId: string,
+  storageKey: string,
+): Promise<void> {
+  if (config.storage) {
+    await config.storage.unlinkStorageKey(storageKey).catch(() => undefined);
+    await config.storage.removeEmptyDocumentDir(userId, documentId).catch(() => undefined);
+    return;
+  }
+  const targetPath = resolveStoragePath(config.storageRoot, storageKey);
+  await safeUnlinkPath(targetPath).catch(() => undefined);
+  await removeEmptyDocAndUserDirs(config.storageRoot, userId, documentId).catch(() => undefined);
 }
 
 export function toDocumentVersionDto(version: DocumentVersion): DocumentVersionDto {
@@ -130,11 +161,7 @@ export async function createDocumentWithInitialVersion(
   const documentId = randomUUID();
   const versionId = randomUUID();
   const storageKey = buildVersionStorageKey(input.userId, documentId, versionId);
-  const permanentPath = await moveStagedFileToPermanent(
-    input.stagedFilePath,
-    config.storageRoot,
-    storageKey,
-  );
+  await persistStagedUpload(config, input.stagedFilePath, storageKey);
 
   try {
     const created = await prisma.$transaction(async (tx) => {
@@ -178,10 +205,7 @@ export async function createDocumentWithInitialVersion(
 
     return { document: detailDto, version: versionDto };
   } catch (err) {
-    await safeUnlinkPath(permanentPath).catch(() => undefined);
-    await removeEmptyDocAndUserDirs(config.storageRoot, input.userId, documentId).catch(
-      () => undefined,
-    );
+    await cleanupFailedUpload(config, input.userId, documentId, storageKey);
     throw err;
   }
 }
@@ -204,11 +228,7 @@ export async function createReplacementVersion(
 
   const versionId = randomUUID();
   const storageKey = buildVersionStorageKey(input.userId, input.documentId, versionId);
-  const permanentPath = await moveStagedFileToPermanent(
-    input.stagedFilePath,
-    config.storageRoot,
-    storageKey,
-  );
+  await persistStagedUpload(config, input.stagedFilePath, storageKey);
 
   try {
     const result = await prisma.$transaction(async (tx) => {
@@ -303,10 +323,7 @@ export async function createReplacementVersion(
       version: createdVersionDto,
     };
   } catch (err) {
-    await safeUnlinkPath(permanentPath).catch(() => undefined);
-    await removeEmptyDocAndUserDirs(config.storageRoot, input.userId, input.documentId).catch(
-      () => undefined,
-    );
+    await cleanupFailedUpload(config, input.userId, input.documentId, storageKey);
     if (
       typeof err === 'object' &&
       err !== null &&

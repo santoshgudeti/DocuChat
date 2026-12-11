@@ -98,28 +98,69 @@ const sessionSecretSchema = z
   .trim()
   .min(32, 'SESSION_TOKEN_SECRET must be configured with at least 32 characters');
 
+function parseBareHttpOrigin(raw: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+
+  if (
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+    (parsed.pathname !== '/' && parsed.pathname !== '') ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return null;
+  }
+
+  return parsed.origin;
+}
+
+const optionalTrimmedStringSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z.string().trim().min(1).optional(),
+);
+
+const supabaseUrlSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z
+    .string()
+    .trim()
+    .transform((raw, ctx) => {
+      const origin = parseBareHttpOrigin(raw);
+      if (!origin) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'SUPABASE_URL must be a bare http/https origin without path, query, or hash.',
+        });
+        return z.NEVER;
+      }
+      return origin;
+    })
+    .optional(),
+);
+
+const supabaseBucketSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z
+    .string()
+    .trim()
+    .regex(
+      /^[a-z0-9][a-z0-9._-]{0,62}$/,
+      'SUPABASE_STORAGE_BUCKET must be 1-63 lowercase alphanumeric, dot, underscore, or hyphen characters.',
+    )
+    .optional(),
+);
+
 const webOriginSchema = z
   .string()
   .trim()
   .default('http://localhost:3000')
   .transform((raw, ctx) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(raw);
-    } catch {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'WEB_ORIGIN must be a valid URL origin (e.g., https://app.example.com).',
-      });
-      return z.NEVER;
-    }
-
-    if (
-      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
-      (parsed.pathname !== '/' && parsed.pathname !== '') ||
-      parsed.search !== '' ||
-      parsed.hash !== ''
-    ) {
+    const origin = parseBareHttpOrigin(raw);
+    if (!origin) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'WEB_ORIGIN must be a bare http/https origin without path, query, or hash.',
@@ -127,7 +168,7 @@ const webOriginSchema = z
       return z.NEVER;
     }
 
-    return parsed.origin;
+    return origin;
   });
 
 const storageRootSchema = z
@@ -156,6 +197,10 @@ const envSchema = z.object({
   WEB_ORIGIN: webOriginSchema,
   TRUST_PROXY: trustProxySchema,
   STORAGE_ROOT: storageRootSchema,
+  SUPABASE_URL: supabaseUrlSchema,
+  SUPABASE_SERVICE_ROLE_KEY: optionalTrimmedStringSchema,
+  SUPABASE_STORAGE_BUCKET: supabaseBucketSchema,
+  SUPABASE_STORAGE_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(30_000),
   MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(104_857_600).default(26_214_400),
   INGEST_MAX_GLOBAL_QUEUED: z.coerce.number().int().positive().max(500).default(20),
   INGEST_MAX_USER_OUTSTANDING: z.coerce.number().int().positive().max(50).default(3),
@@ -181,9 +226,54 @@ const envSchema = z.object({
       message: 'INGEST_HEARTBEAT_INTERVAL_MS must be strictly less than INGEST_LEASE_SECONDS * 1000.',
     });
   }
+
+  const hasAnySupabaseSetting =
+    data.SUPABASE_URL !== undefined ||
+    data.SUPABASE_SERVICE_ROLE_KEY !== undefined ||
+    data.SUPABASE_STORAGE_BUCKET !== undefined;
+  if (hasAnySupabaseSetting) {
+    if (!data.SUPABASE_URL) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SUPABASE_URL'],
+        message: 'SUPABASE_URL is required when Supabase Storage is configured.',
+      });
+    }
+    if (!data.SUPABASE_SERVICE_ROLE_KEY) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SUPABASE_SERVICE_ROLE_KEY'],
+        message: 'SUPABASE_SERVICE_ROLE_KEY is required when Supabase Storage is configured.',
+      });
+    }
+  }
 });
 
 export type AppEnv = z.infer<typeof envSchema>;
+
+export interface SupabaseStorageEnvConfig {
+  url: string;
+  serviceRoleKey: string;
+  bucket: string;
+  timeoutMs: number;
+}
+
+export function resolveSupabaseStorageConfig(
+  appEnv: Pick<
+    AppEnv,
+    'SUPABASE_URL' | 'SUPABASE_SERVICE_ROLE_KEY' | 'SUPABASE_STORAGE_BUCKET' | 'SUPABASE_STORAGE_TIMEOUT_MS'
+  >,
+): SupabaseStorageEnvConfig | null {
+  if (!appEnv.SUPABASE_URL || !appEnv.SUPABASE_SERVICE_ROLE_KEY) {
+    return null;
+  }
+  return {
+    url: appEnv.SUPABASE_URL,
+    serviceRoleKey: appEnv.SUPABASE_SERVICE_ROLE_KEY,
+    bucket: appEnv.SUPABASE_STORAGE_BUCKET ?? 'docuchat-pdfs',
+    timeoutMs: appEnv.SUPABASE_STORAGE_TIMEOUT_MS,
+  };
+}
 
 export function resolveApiListenPort(appEnv: Pick<AppEnv, 'PORT' | 'API_PORT'>): number {
   return appEnv.PORT ?? appEnv.API_PORT;
@@ -224,6 +314,12 @@ export function parseEnv(rawEnv: NodeJS.ProcessEnv = process.env): AppEnv {
     }
     if (!rawEnv.STORAGE_ROOT || rawEnv.STORAGE_ROOT.trim().length === 0) {
       prodIssues.push('STORAGE_ROOT: STORAGE_ROOT must be explicitly configured in production.');
+    }
+    if (data.SUPABASE_URL) {
+      const supabaseParsed = new URL(data.SUPABASE_URL);
+      if (supabaseParsed.protocol !== 'https:' && !LOOPBACK_HOSTS.has(supabaseParsed.hostname)) {
+        prodIssues.push('SUPABASE_URL: Non-loopback SUPABASE_URL must use https:// in production.');
+      }
     }
     if (!rawEnv.TRUST_PROXY || rawEnv.TRUST_PROXY.trim().length === 0) {
       prodIssues.push('TRUST_PROXY: TRUST_PROXY must be explicitly configured in production.');

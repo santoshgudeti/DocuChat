@@ -20,10 +20,8 @@ import {
   GeminiAnswerGenerator,
   type AnswerGenerator,
 } from './services/rag/answer-generator.service.js';
-import {
-  createLocalStorageBackend,
-  type StorageBackend,
-} from './services/storage/local-storage.service.js';
+import type { StorageBackend } from './services/storage/local-storage.service.js';
+import { createConfiguredStorageBackend } from './services/storage/storage-factory.js';
 
 export interface RateLimitOptions {
   enabled?: boolean;
@@ -135,7 +133,7 @@ export function createApp({
     nodeEnv: env.NODE_ENV,
   });
 
-  const storage = customStorage ?? createLocalStorageBackend(env.STORAGE_ROOT);
+  const storage = customStorage ?? createConfiguredStorageBackend(env).storage;
   const embeddingProvider =
     customEmbeddingProvider ??
     new GeminiEmbeddingProvider({

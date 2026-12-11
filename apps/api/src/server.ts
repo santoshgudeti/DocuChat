@@ -7,14 +7,13 @@ import { GeminiEmbeddingProvider } from './services/ingestion/embedding.service.
 import { createIngestionWorker } from './services/ingestion/ingestion-worker.service.js';
 import { GeminiAnswerGenerator } from './services/rag/answer-generator.service.js';
 import { reconcileStorageAndDeletions } from './services/reconciliation.service.js';
-import {
-  createLocalStorageBackend,
-  ensureStorageDirectories,
-} from './services/storage/local-storage.service.js';
+import { ensureStorageDirectories } from './services/storage/local-storage.service.js';
+import { createConfiguredStorageBackend } from './services/storage/storage-factory.js';
 
 import { sanitizeErrorForLog } from './utils/errors.js';
 
-const storage = createLocalStorageBackend(env.STORAGE_ROOT);
+const storageSelection = createConfiguredStorageBackend(env);
+const storage = storageSelection.storage;
 
 await ensureStorageDirectories(env.STORAGE_ROOT);
 
@@ -61,6 +60,11 @@ const app = createApp({
 const listenPort = resolveApiListenPort(env);
 const server = app.listen(listenPort, DEFAULT_API_HOST, () => {
   console.log(`DocuChat API listening on http://${DEFAULT_API_HOST}:${listenPort}`);
+  console.log(
+    storageSelection.provider === 'supabase'
+      ? `DocuChat storage backend: supabase (bucket: ${storageSelection.bucket})`
+      : 'DocuChat storage backend: local',
+  );
 });
 
 server.on('error', (err) => {
