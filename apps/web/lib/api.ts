@@ -1,4 +1,14 @@
-import type { ApiErrorResponse, AuthResponse, DocumentSummaryDto, UserDto } from '@docuchat/shared';
+import type {
+  ApiErrorResponse,
+  AskQuestionResponse,
+  AuthResponse,
+  ConversationDetailDto,
+  ConversationSummaryDto,
+  DocumentDetailDto,
+  DocumentSummaryDto,
+  DocumentVersionDto,
+  UserDto,
+} from '@docuchat/shared';
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000';
 
@@ -18,7 +28,11 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
 
-  if (init.body !== undefined && !headers.has('Content-Type')) {
+  if (
+    init.body !== undefined &&
+    !(init.body instanceof FormData) &&
+    !headers.has('Content-Type')
+  ) {
     headers.set('Content-Type', 'application/json');
   }
 
@@ -103,4 +117,150 @@ export async function listDocuments(): Promise<DocumentSummaryDto[]> {
     cache: 'no-store',
   });
   return data.documents;
+}
+
+export async function getDocumentDetail(documentId: string): Promise<DocumentDetailDto> {
+  const data = await requestJson<{ document: DocumentDetailDto }>(`/documents/${documentId}`, {
+    method: 'GET',
+    cache: 'no-store',
+  });
+  return data.document;
+}
+
+export async function uploadDocument(
+  file: File,
+  title?: string,
+): Promise<{ document: DocumentDetailDto; version: DocumentVersionDto }> {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (title && title.trim().length > 0) {
+    formData.append('title', title.trim());
+  }
+
+  return requestJson<{ document: DocumentDetailDto; version: DocumentVersionDto }>('/documents', {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+export async function replaceDocumentVersion(
+  documentId: string,
+  file: File,
+): Promise<{ document: DocumentDetailDto; version: DocumentVersionDto }> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  return requestJson<{ document: DocumentDetailDto; version: DocumentVersionDto }>(
+    `/documents/${documentId}/versions`,
+    {
+      method: 'POST',
+      body: formData,
+    },
+  );
+}
+
+function parseFilenameFromContentDisposition(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+  const match = headerValue.match(/filename="([^"]+)"/i);
+  return match?.[1] ?? null;
+}
+
+export async function downloadDocumentVersion(
+  documentId: string,
+  versionId: string,
+  fallbackFilename = 'document.pdf',
+): Promise<void> {
+  const response = await fetch(
+    `${API_BASE_URL}/documents/${documentId}/versions/${versionId}/file`,
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+  );
+
+  if (!response.ok) {
+    let errorBody: ApiErrorResponse | null = null;
+    try {
+      errorBody = (await response.json()) as ApiErrorResponse;
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new ApiClientError(
+      response.status,
+      errorBody?.error?.code ?? 'DOWNLOAD_FAILED',
+      errorBody?.error?.message ?? `Download failed with status ${response.status}.`,
+    );
+  }
+
+  const blob = await response.blob();
+  const filename =
+    parseFilenameFromContentDisposition(response.headers.get('Content-Disposition')) ??
+    fallbackFilename;
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function deleteDocument(documentId: string): Promise<{ deleted: true; id: string }> {
+  return requestJson<{ deleted: true; id: string }>(`/documents/${documentId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function listConversations(): Promise<ConversationSummaryDto[]> {
+  const data = await requestJson<{ conversations: ConversationSummaryDto[] }>('/conversations', {
+    method: 'GET',
+    cache: 'no-store',
+  });
+  return data.conversations;
+}
+
+export async function createConversation(title?: string): Promise<ConversationSummaryDto> {
+  const body =
+    title && title.trim().length > 0 ? { title: title.trim() } : {};
+  const data = await requestJson<{ conversation: ConversationSummaryDto }>('/conversations', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  return data.conversation;
+}
+
+export async function getConversationDetail(
+  conversationId: string,
+): Promise<ConversationDetailDto> {
+  const data = await requestJson<{ conversation: ConversationDetailDto }>(
+    `/conversations/${conversationId}`,
+    {
+      method: 'GET',
+      cache: 'no-store',
+    },
+  );
+  return data.conversation;
+}
+
+export async function deleteConversation(
+  conversationId: string,
+): Promise<{ deleted: true; id: string }> {
+  return requestJson<{ deleted: true; id: string }>(`/conversations/${conversationId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function askConversationQuestion(
+  conversationId: string,
+  input: { content: string; documentIds?: string[] },
+): Promise<AskQuestionResponse> {
+  return requestJson<AskQuestionResponse>(`/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }
