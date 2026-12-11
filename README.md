@@ -2,6 +2,8 @@
 
 DocuChat is a multi-user Retrieval-Augmented Generation (RAG) web application built with TypeScript, Next.js, Tailwind CSS, Express, PostgreSQL (`pgvector`), Prisma, and the Google Gemini API. Authenticated users can upload private PDFs, manage replacement document versions, ask natural-language questions scoped across all or selected documents, inspect page-accurate backend-verified citations, and permanently delete both database records and stored PDF files.
 
+- **Live Demo**: https://docuchat-web-gshq.onrender.com *(deployed on Render free tier — allow ~30–50s cold wake-up if idle)*
+
 ---
 
 ## Table of Contents
@@ -57,13 +59,18 @@ People store critical facts inside dense, multi-page PDFs—contracts, policies,
 
 ## 3. Screenshots
 
-> _Pending manual capture — live screenshots are not checked into the repository yet._
->
-> | View | Description | Placeholder |
-> | --- | --- | --- |
-> | **Desktop Workspace** | Three-panel layout (Documents & scope filter, Conversations, Grounded Chat + Citations) | `docs/screenshots/workspace-desktop.png` *(capture before submission)* |
-> | **Abstention & Deleted Source State** | Amber insufficient-evidence notice and historical source-unavailable indicator | `docs/screenshots/citations-abstention.png` *(capture before submission)* |
-> | **Mobile Workspace** | Stacked responsive layout with quick-navigation controls (`390x844`) | `docs/screenshots/workspace-mobile.png` *(capture before submission)* |
+Captured from the live Render deployment (`https://docuchat-web-gshq.onrender.com`):
+
+### Desktop Workspace (Three-Panel View)
+![DocuChat desktop three-panel workspace](docs/screenshots/workspace-desktop.png)
+
+### Insufficient-Evidence Abstention
+![DocuChat abstention when evidence is missing](docs/screenshots/citations-abstention.png)
+
+### Mobile Workspace & Verified Sources Citations
+| Mobile Workspace (`390px` stacked layout) | Verified Sources Citation Card |
+| --- | --- |
+| ![DocuChat mobile workspace](docs/screenshots/workspace-mobile.png) | ![DocuChat verified sources card on mobile](docs/screenshots/mobile-verified-sources.png) |
 
 ---
 
@@ -477,4 +484,4 @@ Verified against the ViralLens take-home brief:
 | **Real permanent deletion** | Tombstone `DELETED`, `FOR SHARE` vs `FOR UPDATE` locking, `StorageDeletionTask`, DB purge after unlink | **Verified** via `documents-phase3a.integration.test.ts`, `phase3a1-reliability.integration.test.ts`, and `Scenario C` concurrency test. |
 | **No secrets in repo + one command to run** | `.gitignore` excludes `.env`/`storage/`, [`scripts/start-local.mjs`](scripts/start-local.mjs) (`npm run start:local`) | **Verified (ignores & current working tree)** via `git check-ignore .env`, working-tree pattern checks, and startup execution (full Git commit history scan not performed). |
 | **README + AI setup (`CLAUDE.md`) + one AI mistake** | Root `README.md` + `CLAUDE.md` + documented Gemini model incident (`941a8a1`) | **Verified** in this repository. |
-| **Demo video & submission screenshots** | Not generated programmatically; pending manual recording / capture before email reply | **Pending manual step**. |
+| **Submission screenshots & demo video** | Screenshots captured in [`docs/screenshots/`](docs/screenshots) & embedded in README; demo video pending manual recording | **Screenshots verified**; demo video pending before email reply. |
