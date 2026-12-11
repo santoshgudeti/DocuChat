@@ -12,6 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatPanel } from '@/components/chat-panel';
 import { ConversationSidebar } from '@/components/conversation-sidebar';
 import { DocumentsPanel } from '@/components/documents-panel';
+import { UserGuidePanel } from '@/components/user-guide-panel';
 import {
   ApiClientError,
   askConversationQuestion,
@@ -44,6 +45,7 @@ export default function DashboardPage() {
   const pollCyclesRef = useRef(0);
 
   const [user, setUser] = useState<UserDto | null>(null);
+  const [activeTab, setActiveTab] = useState<'workspace' | 'guide'>('workspace');
   const [loadingSession, setLoadingSession] = useState(true);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -461,6 +463,14 @@ export default function DashboardPage() {
     [documents],
   );
 
+  const scopedDocuments = useMemo(() => {
+    if (selectedDocumentIds.length === 0) return [];
+    const selectedSet = new Set(selectedDocumentIds);
+    return documents
+      .filter((d) => selectedSet.has(d.id))
+      .map((d) => ({ id: d.id, title: d.title }));
+  }, [documents, selectedDocumentIds]);
+
   const activeConversation = selectedConversationId
     ? conversationCache[selectedConversationId] ?? null
     : null;
@@ -493,49 +503,94 @@ export default function DashboardPage() {
   return (
     <div className="min-h-screen overflow-x-hidden bg-slate-50">
       <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6">
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold tracking-tight text-slate-900">
-              DocuChat Workspace
-            </h1>
-            <p className="truncate text-xs text-slate-600">
-              Signed in as <span className="font-medium text-slate-900">{user.email}</span>
-              {user.name ? ` (${user.name})` : ''}
-            </p>
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-sm font-bold text-white">
+              D
+            </span>
+            <div className="min-w-0">
+              <h1 className="truncate text-lg font-semibold tracking-tight text-slate-900 sm:text-xl">
+                DocuChat Workspace
+              </h1>
+              <p className="truncate text-xs text-slate-600">
+                Signed in as <span className="font-medium text-slate-900">{user.email}</span>
+                {user.name ? ` (${user.name})` : ''}
+              </p>
+            </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            <nav aria-label="Workspace sections" className="flex items-center gap-2 lg:hidden">
-              <a
-                href="#documents-section"
-                className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            <div
+              role="tablist"
+              aria-label="Primary application views"
+              className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-1"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'workspace'}
+                onClick={() => setActiveTab('workspace')}
+                className={`min-h-8 rounded-lg px-3 py-1 text-xs font-medium transition-colors sm:text-sm ${
+                  activeTab === 'workspace'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
-                Docs ({documents.length})
-              </a>
-              <a
-                href="#conversations-section"
-                className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                Workspace
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'guide'}
+                onClick={() => setActiveTab('guide')}
+                className={`min-h-8 rounded-lg px-3 py-1 text-xs font-medium transition-colors sm:text-sm ${
+                  activeTab === 'guide'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
-                Chats ({conversations.length})
-              </a>
-              <a
-                href="#chat-section"
-                className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Q&amp;A
-              </a>
-            </nav>
+                Help &amp; User Guide
+              </button>
+            </div>
 
             <button
               type="button"
               onClick={handleLogout}
               disabled={loggingOut}
-              className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              className="min-h-9 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 sm:text-sm"
             >
               {loggingOut ? 'Signing out...' : 'Sign out'}
             </button>
           </div>
         </div>
+
+        {activeTab === 'workspace' ? (
+          <nav
+            aria-label="Workspace sections"
+            className="border-t border-slate-100 bg-slate-50/70 px-4 py-2 lg:hidden"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href="#documents-section"
+                className="inline-flex min-h-8 items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Docs ({documents.length})
+              </a>
+              <a
+                href="#conversations-section"
+                className="inline-flex min-h-8 items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Chats ({conversations.length})
+              </a>
+              <a
+                href="#chat-section"
+                className="inline-flex min-h-8 items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Q&amp;A
+              </a>
+            </div>
+          </nav>
+        ) : null}
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6">
@@ -548,49 +603,56 @@ export default function DashboardPage() {
           </div>
         ) : null}
 
-        <div className="grid grid-cols-1 gap-5 lg:h-[calc(100vh-8.5rem)] lg:grid-cols-[340px_270px_minmax(0,1fr)]">
-          <DocumentsPanel
-            documents={documents}
-            selectedDocumentIds={selectedDocumentIds}
-            uploading={uploading}
-            polling={pollingActive}
-            uploadError={uploadError}
-            actionError={docActionError}
-            busyDocumentId={busyDocumentId}
-            onUpload={handleUpload}
-            onReplace={handleReplace}
-            onDownload={handleDownload}
-            onDelete={handleDeleteDocument}
-            onToggleDocumentScope={handleToggleDocumentScope}
-            onClearDocumentScope={() => setSelectedDocumentIds([])}
-          />
+        {activeTab === 'guide' ? (
+          <UserGuidePanel onBackToWorkspace={() => setActiveTab('workspace')} />
+        ) : (
+          <div className="grid grid-cols-1 gap-5 lg:h-[calc(100vh-8.5rem)] lg:grid-cols-[340px_270px_minmax(0,1fr)]">
+            <DocumentsPanel
+              documents={documents}
+              selectedDocumentIds={selectedDocumentIds}
+              uploading={uploading}
+              polling={pollingActive}
+              uploadError={uploadError}
+              actionError={docActionError}
+              busyDocumentId={busyDocumentId}
+              onUpload={handleUpload}
+              onReplace={handleReplace}
+              onDownload={handleDownload}
+              onDelete={handleDeleteDocument}
+              onToggleDocumentScope={handleToggleDocumentScope}
+              onClearDocumentScope={() => setSelectedDocumentIds([])}
+            />
 
-          <ConversationSidebar
-            conversations={conversations}
-            selectedConversationId={selectedConversationId}
-            loadingList={loadingConversations}
-            creating={creatingConversation}
-            deletingId={deletingConversationId}
-            error={conversationError}
-            onCreateConversation={handleCreateConversation}
-            onSelectConversation={handleSelectConversation}
-            onDeleteConversation={handleDeleteConversation}
-          />
+            <ConversationSidebar
+              conversations={conversations}
+              selectedConversationId={selectedConversationId}
+              loadingList={loadingConversations}
+              creating={creatingConversation}
+              deletingId={deletingConversationId}
+              error={conversationError}
+              onCreateConversation={handleCreateConversation}
+              onSelectConversation={handleSelectConversation}
+              onDeleteConversation={handleDeleteConversation}
+            />
 
-          <ChatPanel
-            conversation={activeConversation}
-            selectedConversationId={selectedConversationId}
-            loadingConversation={loadingDetail}
-            sending={sendingMessage}
-            creatingConversation={creatingConversation}
-            error={chatError}
-            readyDocumentCount={readyDocumentCount}
-            selectedDocumentIds={selectedDocumentIds}
-            insufficientEvidenceMessageIds={insufficientEvidenceIds}
-            onSendMessage={handleSendMessage}
-            onCreateConversation={() => handleCreateConversation()}
-          />
-        </div>
+            <ChatPanel
+              conversation={activeConversation}
+              selectedConversationId={selectedConversationId}
+              loadingConversation={loadingDetail}
+              sending={sendingMessage}
+              creatingConversation={creatingConversation}
+              error={chatError}
+              readyDocumentCount={readyDocumentCount}
+              selectedDocumentIds={selectedDocumentIds}
+              scopedDocuments={scopedDocuments}
+              insufficientEvidenceMessageIds={insufficientEvidenceIds}
+              onSendMessage={handleSendMessage}
+              onCreateConversation={() => handleCreateConversation()}
+              onClearDocumentScope={() => setSelectedDocumentIds([])}
+              onOpenHelp={() => setActiveTab('guide')}
+            />
+          </div>
+        )}
       </main>
     </div>
   );

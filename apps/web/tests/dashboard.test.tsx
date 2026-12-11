@@ -20,6 +20,8 @@ vi.mock('next/navigation', () => ({
 
 const apiMocks = vi.hoisted(() => ({
   getCurrentUser: vi.fn(),
+  loginUser: vi.fn(),
+  registerUser: vi.fn(),
   logoutUser: vi.fn(),
   listDocuments: vi.fn(),
   uploadDocument: vi.fn(),
@@ -42,6 +44,9 @@ vi.mock('@/lib/api', async () => {
 });
 
 import DashboardPage from '@/app/dashboard/page';
+import HomePage from '@/app/page';
+import LoginPage from '@/app/login/page';
+import RegisterPage from '@/app/register/page';
 import { ApiClientError } from '@/lib/api';
 
 function makeUser(): UserDto {
@@ -466,5 +471,251 @@ describe('Phase 3C.3 Frontend: Dashboard Workspace, Documents, Conversations & C
     expect(headers.get('X-CSRF-Protection')).toBe('1');
     expect(headers.get('Content-Type')).toBeNull();
     expect(init.body).toBeInstanceOf(FormData);
+  });
+
+  it('communicates AI search scope clearly, toggles single-document vs all-ready filtering, and resets cleanly', async () => {
+    const docAlpha = makeDoc('doc-alpha', 'Alpha Spec', 'READY');
+    const docBeta = makeDoc('doc-beta', 'Beta Policy', 'READY');
+    const conv: ConversationSummaryDto = {
+      id: 'conv-scope',
+      title: 'Scope Check',
+      createdAt: '2026-12-11T00:00:00.000Z',
+      updatedAt: '2026-12-11T00:00:00.000Z',
+      messageCount: 0,
+    };
+
+    let msgSeq = 0;
+    apiMocks.listDocuments.mockResolvedValue([docAlpha, docBeta]);
+    apiMocks.listConversations.mockResolvedValue([conv]);
+    apiMocks.getConversationDetail.mockResolvedValue({ ...conv, messages: [] });
+    apiMocks.askConversationQuestion.mockImplementation(async (_id: string, body: { content: string }) => {
+      msgSeq += 1;
+      return {
+        userMessage: {
+          id: `u-${msgSeq}`,
+          conversationId: 'conv-scope',
+          role: 'USER',
+          content: body.content,
+          hasDeletedSources: false,
+          createdAt: '2026-12-11T00:00:01.000Z',
+          sources: [],
+        },
+        assistantMessage: {
+          id: `a-${msgSeq}`,
+          conversationId: 'conv-scope',
+          role: 'ASSISTANT',
+          content: `Grounded reply ${msgSeq}`,
+          hasDeletedSources: false,
+          createdAt: '2026-12-11T00:00:02.000Z',
+          sources: [],
+        },
+        insufficientEvidence: false,
+      };
+    });
+
+    render(<DashboardPage />);
+
+    expect(await screen.findByText('Searching all 2 READY documents')).toBeTruthy();
+    const allReadyBtn = screen.getByRole('button', { name: 'All ready documents (2)' });
+    expect(allReadyBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Default query omits documentIds (searches all READY docs)
+    const input = screen.getByLabelText('Ask a question about your documents');
+    fireEvent.change(input, { target: { value: 'First all-docs query' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(apiMocks.askConversationQuestion).toHaveBeenNthCalledWith(1, 'conv-scope', {
+        content: 'First all-docs query',
+      });
+    });
+
+    // Select Alpha Spec -> updates header banner and sends documentIds: ['doc-alpha']
+    const alphaCheckbox = screen.getByRole('checkbox', {
+      name: 'Include Alpha Spec in AI search scope',
+    }) as HTMLInputElement;
+    fireEvent.click(alphaCheckbox);
+    expect(alphaCheckbox.checked).toBe(true);
+    expect(allReadyBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByText('Scoped to 1 selected document')).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: 'Scoped query' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(apiMocks.askConversationQuestion).toHaveBeenNthCalledWith(2, 'conv-scope', {
+        content: 'Scoped query',
+        documentIds: ['doc-alpha'],
+      });
+    });
+
+    // Clear via Chat header reset button -> returns to all READY documents
+    fireEvent.click(screen.getByRole('button', { name: 'Use all ready documents' }));
+    expect(alphaCheckbox.checked).toBe(false);
+    expect(allReadyBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('Searching all 2 READY documents')).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: 'Back to all docs' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(apiMocks.askConversationQuestion).toHaveBeenNthCalledWith(3, 'conv-scope', {
+        content: 'Back to all docs',
+      });
+    });
+  });
+
+  it('navigates between Workspace and Help & User Guide without losing workspace state', async () => {
+    const docReady = makeDoc('doc-keep', 'Preserved Handbook', 'READY');
+    const conv: ConversationSummaryDto = {
+      id: 'conv-keep',
+      title: 'Preserved Chat',
+      createdAt: '2026-12-11T00:00:00.000Z',
+      updatedAt: '2026-12-11T00:00:00.000Z',
+      messageCount: 0,
+    };
+
+    apiMocks.listDocuments.mockResolvedValue([docReady]);
+    apiMocks.listConversations.mockResolvedValue([conv]);
+    apiMocks.getConversationDetail.mockResolvedValue({ ...conv, messages: [] });
+
+    render(<DashboardPage />);
+    expect(await screen.findByText('Preserved Handbook')).toBeTruthy();
+
+    // Switch to Help & User Guide tab
+    fireEvent.click(screen.getByRole('tab', { name: 'Help & User Guide' }));
+    expect(await screen.findByRole('heading', { name: 'DocuChat Help & User Guide' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '7. Understanding AI search scope and document selection' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '14. Troubleshooting common errors' })).toBeTruthy();
+
+    // Return to workspace cleanly and verify document + conversation remain mounted/loaded
+    fireEvent.click(screen.getByRole('button', { name: 'Back to workspace' }));
+    expect(await screen.findByText('Preserved Handbook')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Preserved Chat' })).toBeTruthy();
+  });
+
+  it('renders landing, login, and registration pages cleanly and submits auth requests', async () => {
+    render(<HomePage />);
+    expect(screen.getByText(/Answers with evidence\./)).toBeTruthy();
+    expect(screen.getAllByRole('link', { name: 'Create account' })[0]?.getAttribute('href')).toBe(
+      '/register',
+    );
+    cleanup();
+
+    apiMocks.getCurrentUser.mockResolvedValue(null);
+    apiMocks.loginUser.mockResolvedValue(makeUser());
+
+    render(<LoginPage />);
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'alice@example.com' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'secret1234' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => {
+      expect(apiMocks.loginUser).toHaveBeenCalledWith({
+        email: 'alice@example.com',
+        password: 'secret1234',
+      });
+      expect(routerMock.push).toHaveBeenCalledWith('/dashboard');
+    });
+    cleanup();
+
+    vi.clearAllMocks();
+    apiMocks.getCurrentUser.mockResolvedValue(null);
+    apiMocks.registerUser.mockResolvedValue(makeUser());
+
+    render(<RegisterPage />);
+    expect(await screen.findByRole('heading', { name: 'Create account' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Name (optional)'), { target: { value: 'Alice' } });
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'alice@example.com' } });
+    fireEvent.change(screen.getByLabelText('Password (minimum 8 characters)'), {
+      target: { value: 'secret1234' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+
+    await waitFor(() => {
+      expect(apiMocks.registerUser).toHaveBeenCalledWith({
+        email: 'alice@example.com',
+        password: 'secret1234',
+        name: 'Alice',
+      });
+      expect(routerMock.push).toHaveBeenCalledWith('/dashboard');
+    });
+  });
+
+  it('restores insufficient-evidence banner and citation history cleanly after reloading persisted conversation messages', async () => {
+    const convReload: ConversationSummaryDto = {
+      id: 'conv-reload',
+      title: 'Reloaded History',
+      createdAt: '2026-12-11T00:00:00.000Z',
+      updatedAt: '2026-12-11T00:05:00.000Z',
+      messageCount: 4,
+    };
+
+    const persistedDetail: ConversationDetailDto = {
+      ...convReload,
+      messages: [
+        {
+          id: 'hist-u-1',
+          conversationId: 'conv-reload',
+          role: 'USER',
+          content: 'What is the warranty?',
+          hasDeletedSources: false,
+          createdAt: '2026-12-11T00:01:00.000Z',
+          sources: [],
+        },
+        {
+          id: 'hist-a-1',
+          conversationId: 'conv-reload',
+          role: 'ASSISTANT',
+          content: 'Warranty coverage is 24 months [S1].',
+          hasDeletedSources: false,
+          createdAt: '2026-12-11T00:01:01.000Z',
+          sources: [
+            {
+              id: 'hist-src-1',
+              documentChunkId: 'chunk-1',
+              documentId: 'doc-1',
+              documentVersionId: 'ver-1',
+              documentTitle: 'Warranty Guide',
+              pageStart: 2,
+              pageEnd: 2,
+              quoteSnippet: 'Standard warranty coverage is 24 months.',
+              similarityScore: 0.88,
+              rank: 1,
+            },
+          ],
+        },
+        {
+          id: 'hist-u-2',
+          conversationId: 'conv-reload',
+          role: 'USER',
+          content: 'What is the CEO salary?',
+          hasDeletedSources: false,
+          createdAt: '2026-12-11T00:02:00.000Z',
+          sources: [],
+        },
+        {
+          id: 'hist-a-2',
+          conversationId: 'conv-reload',
+          role: 'ASSISTANT',
+          content:
+            'I could not find enough supporting information in your uploaded documents to answer that question.',
+          hasDeletedSources: false,
+          createdAt: '2026-12-11T00:02:01.000Z',
+          sources: [],
+        },
+      ],
+    };
+
+    apiMocks.listConversations.mockResolvedValue([convReload]);
+    apiMocks.getConversationDetail.mockResolvedValue(persistedDetail);
+
+    render(<DashboardPage />);
+
+    expect(await screen.findByText('Warranty coverage is 24 months [S1].')).toBeTruthy();
+    expect(screen.getByText('[1] Warranty Guide')).toBeTruthy();
+    expect(screen.getByText('Page 2')).toBeTruthy();
+    expect(screen.getByText(/Insufficient document evidence/)).toBeTruthy();
   });
 });
