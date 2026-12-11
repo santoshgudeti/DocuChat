@@ -163,40 +163,34 @@ export async function processDocumentDeletionTasks(
   for (const task of claimed) {
     try {
       await storage.unlinkStorageKey(task.storageKey);
-      await prisma.storageDeletionTask.updateMany({
-        where: {
-          id: task.id,
-          completedAt: null,
-          claimOwner: task.claimOwner,
-        },
-        data: {
-          completedAt: new Date(),
-          lastError: null,
-          claimOwner: null,
-          claimExpiresAt: null,
-        },
-      });
+      await prisma.$executeRaw`
+        UPDATE storage_deletion_tasks
+        SET completed_at = NOW(),
+            last_error = NULL,
+            claim_owner = NULL,
+            claim_expires_at = NULL
+        WHERE id = ${task.id}::uuid
+          AND completed_at IS NULL
+          AND claim_owner = ${task.claimOwner}
+      `;
     } catch (err) {
       const nextAttempts = task.attempts + 1;
-      const nextRetryAt = new Date(Date.now() + computeBackoffMs(nextAttempts));
+      const backoffMs = computeBackoffMs(nextAttempts);
       const sanitizedError = sanitizeErrorForLog(err);
       try {
-        const updated = await prisma.storageDeletionTask.updateMany({
-          where: {
-            id: task.id,
-            completedAt: null,
-            claimOwner: task.claimOwner,
-          },
-          data: {
-            attempts: { increment: 1 },
-            lastError: sanitizedError,
-            nextRetryAt,
-            claimOwner: null,
-            claimExpiresAt: null,
-          },
-        });
+        const updatedCount = await prisma.$executeRaw`
+          UPDATE storage_deletion_tasks
+          SET attempts = attempts + 1,
+              last_error = ${sanitizedError},
+              next_retry_at = NOW() + (${backoffMs} * interval '1 millisecond'),
+              claim_owner = NULL,
+              claim_expires_at = NULL
+          WHERE id = ${task.id}::uuid
+            AND completed_at IS NULL
+            AND claim_owner = ${task.claimOwner}
+        `;
 
-        if (updated.count === 1 && nextAttempts === MAX_DELETION_ATTEMPTS) {
+        if (updatedCount === 1 && nextAttempts === MAX_DELETION_ATTEMPTS) {
           console.error(
             JSON.stringify({
               event: 'storage_deletion_task_exhausted',

@@ -70,17 +70,28 @@ export async function reconcileStorageAndDeletions(
 
   await ensureStorageDirectories(storageRoot);
 
-  // 1. Retry due StorageDeletionTask items before scanning for orphans
-  const dueTasks = await prisma.storageDeletionTask.findMany({
-    where: {
-      completedAt: null,
-      nextRetryAt: { lte: now },
-      attempts: { lt: MAX_DELETION_ATTEMPTS },
-      OR: [{ claimExpiresAt: null }, { claimExpiresAt: { lte: now } }],
-    },
-    select: { documentId: true, userId: true },
-    distinct: ['documentId'],
-  });
+  // 1. Retry due StorageDeletionTask items before scanning for orphans.
+  // Use PostgreSQL NOW() by default to avoid Node/DB clock-skew inconsistencies;
+  // honor options.now only when callers/tests explicitly inject a deterministic clock.
+  const dueTasks = options.now
+    ? await prisma.storageDeletionTask.findMany({
+        where: {
+          completedAt: null,
+          nextRetryAt: { lte: options.now },
+          attempts: { lt: MAX_DELETION_ATTEMPTS },
+          OR: [{ claimExpiresAt: null }, { claimExpiresAt: { lte: options.now } }],
+        },
+        select: { documentId: true, userId: true },
+        distinct: ['documentId'],
+      })
+    : await prisma.$queryRaw<Array<{ documentId: string; userId: string }>>`
+        SELECT DISTINCT document_id AS "documentId", user_id AS "userId"
+        FROM storage_deletion_tasks
+        WHERE completed_at IS NULL
+          AND next_retry_at <= NOW()
+          AND attempts < ${MAX_DELETION_ATTEMPTS}
+          AND (claim_expires_at IS NULL OR claim_expires_at <= NOW())
+      `;
 
   for (const item of dueTasks) {
     report.retriedDocuments += 1;
@@ -133,7 +144,14 @@ export async function reconcileStorageAndDeletions(
 
   // 3. Sweep stale .part files, aged unreferenced canonical .pdf orphans, and empty directories
   for (const userEntry of await listDirEntriesSafe(canonicalRoot)) {
-    if (!userEntry.isDirectory() || userEntry.name === TEMP_DIR_NAME) continue;
+    if (
+      !userEntry.isDirectory() ||
+      userEntry.name === TEMP_DIR_NAME ||
+      userEntry.name === 'lost+found' ||
+      userEntry.name.startsWith('.')
+    ) {
+      continue;
+    }
     const userDir = path.join(canonicalRoot, userEntry.name);
 
     for (const docEntry of await listDirEntriesSafe(userDir)) {

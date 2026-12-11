@@ -974,6 +974,7 @@ describe('Phase 3A.1: Concurrency, EXDEV, Multer Cleanup, Lifecycle & Directory 
         documentId: docId,
         userId,
         storageKey: ver.storageKey,
+        nextRetryAt: new Date(Date.now() - 60_000),
       },
     });
 
@@ -1099,5 +1100,112 @@ describe('Phase 3A.1: Concurrency, EXDEV, Multer Cleanup, Lifecycle & Directory 
     // Subsequent direct retry failure (10 -> 11) also emits NO duplicate exhaustion alert
     await processDocumentDeletionTasks(prisma, failingStorage, docId, userId, { forceDirect: true });
     expect(getExhaustedLogs()).toHaveLength(1);
+  });
+
+  it('H. M3 clock alignment: deletion retry backoff and reconciliation due checks use PostgreSQL NOW() despite +/-2h Node clock skew', async () => {
+    const realStorage = createLocalStorageBackend(storageRoot);
+    let shouldFail = true;
+    const controlledStorage: StorageBackend = {
+      async unlinkStorageKey(storageKey) {
+        if (shouldFail) {
+          throw Object.assign(new Error('EBUSY: simulated lock'), { code: 'EBUSY' });
+        }
+        return realStorage.unlinkStorageKey(storageKey);
+      },
+      removeEmptyDocumentDir: realStorage.removeEmptyDocumentDir,
+    };
+
+    const app = createApp({ prisma, env: makeTestEnv(storageRoot), rateLimit: { enabled: false } });
+    const { cookie, userId } = await registerAndGetCookie(app, 'clock-align@example.com');
+
+    const up = await request(app)
+      .post('/documents')
+      .set('Cookie', cookie)
+      .set('Origin', 'http://localhost:3000')
+      .attach('file', makePdfBuffer('clock-align'), {
+        filename: 'clock.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(201);
+    const docId = up.body.document.id as string;
+    const ver = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: docId } });
+
+    await prisma.document.update({
+      where: { id: docId },
+      data: { status: 'DELETED', deletedAt: new Date(), activeVersionId: null },
+    });
+    await prisma.$executeRaw`
+      INSERT INTO storage_deletion_tasks (id, document_id, user_id, storage_key, attempts, next_retry_at, created_at)
+      VALUES (${randomUUID()}::uuid, ${docId}::uuid, ${userId}::uuid, ${ver.storageKey}, 0, NOW(), NOW())
+    `;
+
+    const realNowMs = Date.now();
+    try {
+      // 1. Skew Node Date -2 hours behind PostgreSQL NOW(): failure backoff must still use DB NOW() + 30s.
+      vi.useFakeTimers({ toFake: ['Date'], now: realNowMs - 2 * 60 * 60 * 1000 });
+      const failOutcome = await processDocumentDeletionTasks(
+        prisma,
+        controlledStorage,
+        docId,
+        userId,
+        { forceDirect: true },
+      );
+      expect(failOutcome).toEqual({ remaining: 1, activeClaimCount: 0, purged: false });
+
+      const retryCheckRows = await prisma.$queryRaw<
+        Array<{
+          attempts: number;
+          in_expected_db_window: boolean;
+        }>
+      >`
+        SELECT
+          attempts,
+          (
+            next_retry_at > NOW() + interval '20 seconds'
+            AND next_retry_at <= NOW() + interval '40 seconds'
+          ) AS in_expected_db_window
+        FROM storage_deletion_tasks
+        WHERE document_id = ${docId}::uuid
+      `;
+      expect(retryCheckRows[0]?.attempts).toBe(1);
+      expect(retryCheckRows[0]?.in_expected_db_window).toBe(true);
+
+      // 2. Skew Node Date +2 hours ahead of PostgreSQL NOW(): reconciliation without options.now must NOT
+      // treat the DB-future task as due or reset backoff prematurely.
+      vi.setSystemTime(realNowMs + 2 * 60 * 60 * 1000);
+      const earlyReport = await reconcileStorageAndDeletions(
+        prisma,
+        storageRoot,
+        controlledStorage,
+      );
+      expect(earlyReport.retriedDocuments).toBe(0);
+      expect(earlyReport.finalizedDocuments).toBe(0);
+
+      // 3. Make task due in PostgreSQL NOW(), skew Node Date -2 hours behind: reconciliation must STILL
+      // find and purge it via DB NOW() (and remains idempotent on a repeat pass).
+      await prisma.$executeRaw`
+        UPDATE storage_deletion_tasks
+        SET next_retry_at = NOW() - interval '2 seconds'
+        WHERE document_id = ${docId}::uuid
+      `;
+      shouldFail = false;
+      vi.setSystemTime(realNowMs - 2 * 60 * 60 * 1000);
+
+      const dueReport = await reconcileStorageAndDeletions(prisma, storageRoot, controlledStorage);
+      expect(dueReport.retriedDocuments).toBe(1);
+      expect(dueReport.finalizedDocuments).toBe(1);
+      expect(await prisma.document.count({ where: { id: docId } })).toBe(0);
+      expect(await prisma.storageDeletionTask.count({ where: { documentId: docId } })).toBe(0);
+
+      const repeatReport = await reconcileStorageAndDeletions(
+        prisma,
+        storageRoot,
+        controlledStorage,
+      );
+      expect(repeatReport.retriedDocuments).toBe(0);
+      expect(repeatReport.finalizedDocuments).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
