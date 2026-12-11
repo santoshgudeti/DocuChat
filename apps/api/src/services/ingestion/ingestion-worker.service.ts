@@ -482,6 +482,10 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
         );
       }
 
+      console.info(
+        `[ingest] claimed versionId=${job.id} documentId=${job.documentId} attempt=${job.attemptCount}`,
+      );
+
       const extracted = await extractPdfFromStorage({
         storage: options.storage,
         storageKey: job.storageKey,
@@ -496,6 +500,10 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
         maxChunks: options.maxChunks,
       });
 
+      console.info(
+        `[ingest] extracted versionId=${job.id} pages=${extracted.pageCount} chars=${extracted.totalChars} chunks=${chunkDrafts.length}`,
+      );
+
       const embeddings = await options.embeddingProvider.embedDocuments(
         chunkDrafts.map((chunk) => chunk.content),
         { signal: jobAbortController.signal },
@@ -508,6 +516,10 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
           false,
         );
       }
+
+      console.info(
+        `[ingest] embedded versionId=${job.id} vectors=${embeddings.length}`,
+      );
 
       const persistableChunks: PersistableDocumentChunk[] = chunkDrafts.map((draft, idx) => ({
         ...draft,
@@ -522,13 +534,18 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
         chunks: persistableChunks,
         expectedDimensions: options.embeddingProvider.dimensions,
       });
+
+      console.info(`[ingest] ready versionId=${job.id} documentId=${job.documentId}`);
     } catch (err) {
       if (err instanceof LeaseOrDocumentLostError) {
+        logError(`[ingest] lease lost versionId=${job.id} reason=${err.reason}`);
         return;
       }
 
+      const { safeMessage } = classifyIngestionFailure(err);
+
       try {
-        await recordFencedJobFailure(options.prisma, {
+        const outcome = await recordFencedJobFailure(options.prisma, {
           documentVersionId: job.id,
           leaseOwner: job.leaseOwner,
           attemptCount: job.attemptCount,
@@ -537,6 +554,9 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
           retryMaxDelayMs,
           error: err,
         });
+        logError(
+          `[ingest] failed versionId=${job.id} attempt=${job.attemptCount} outcome=${outcome} error=${safeMessage}`,
+        );
       } catch (failureErr) {
         logError(`Ingestion failure update error: ${sanitizeErrorForLog(failureErr)}`);
       }
@@ -615,6 +635,9 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
     if (stopped || pollTimer) {
       return;
     }
+    console.info(
+      `[ingest] worker started concurrency=${concurrency} pollIntervalMs=${pollIntervalMs}`,
+    );
     notifyNewJob();
     pollTimer = setInterval(() => {
       notifyNewJob();
