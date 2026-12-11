@@ -74,7 +74,7 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   TEST_DATABASE_URL: z.string().optional(),
   GEMINI_API_KEY: z.string().optional(),
-  GEMINI_GENERATION_MODEL: z.string().min(1).default('gemini-2.5-flash'),
+  GEMINI_GENERATION_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
   GEMINI_EMBEDDING_MODEL: z.string().min(1).default('gemini-embedding-001'),
   GEMINI_EMBEDDING_DIMENSIONS: z.coerce.number().int().positive().max(3072).default(768),
   GEMINI_EMBEDDING_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(50),

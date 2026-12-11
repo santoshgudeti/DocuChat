@@ -17,7 +17,7 @@ export function getGeminiClient(apiKey = process.env.GEMINI_API_KEY): GoogleGenA
 }
 
 export const geminiModels = {
-  generation: process.env.GEMINI_GENERATION_MODEL ?? 'gemini-2.5-flash',
+  generation: process.env.GEMINI_GENERATION_MODEL ?? 'gemini-3.5-flash-lite',
   embedding: process.env.GEMINI_EMBEDDING_MODEL ?? 'gemini-embedding-001',
   embeddingDimensions: Number(process.env.GEMINI_EMBEDDING_DIMENSIONS ?? 768),
 } as const;

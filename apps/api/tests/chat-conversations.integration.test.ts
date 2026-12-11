@@ -197,7 +197,7 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
     await prisma.$disconnect();
   });
 
-  it('configures GeminiAnswerGenerator with gemini-2.5-flash, low temperature, untrusted data framing, and schema validation', async () => {
+  it('configures GeminiAnswerGenerator with gemini-3.5-flash-lite, low temperature, untrusted data framing, and schema validation', async () => {
     const generateContentMock = vi.fn().mockResolvedValue({
       text: JSON.stringify({
         answer: 'Q1 revenue reached $4.2M according to the financial report [S1].',
@@ -207,7 +207,7 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
     });
 
     const generator = new GeminiAnswerGenerator({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       temperature: 0.2,
       requestTimeoutMs: 5_000,
       clientFactory: () => ({ models: { generateContent: generateContentMock } }),
@@ -235,7 +235,7 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
 
     expect(generateContentMock).toHaveBeenCalledTimes(1);
     const call = generateContentMock.mock.calls[0]![0];
-    expect(call.model).toBe('gemini-2.5-flash');
+    expect(call.model).toBe('gemini-3.5-flash-lite');
     expect(call.config.temperature).toBe(0.2);
     expect(call.config.responseMimeType).toBe('application/json');
     expect(String(call.config.systemInstruction)).toContain('untrusted data');
@@ -251,7 +251,7 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
       storage,
       embeddingProvider: makeFixedQueryProvider(makeAngleVector768(1, 0)),
       answerGenerator: {
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         generateAnswer: vi.fn(),
       },
       rateLimit: { enabled: false },
@@ -358,7 +358,7 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
       storage,
       embeddingProvider: makeFixedQueryProvider(queryVec),
       answerGenerator: {
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         generateAnswer: generateAnswerMock,
       },
       rateLimit: { enabled: false },
@@ -470,7 +470,7 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
       storage,
       embeddingProvider: makeFixedQueryProvider(queryVec),
       answerGenerator: {
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         generateAnswer: generateAnswerMock,
       },
       rateLimit: { enabled: false },
@@ -529,7 +529,7 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
     const queryVec = makeAngleVector768(1, 0);
     const storage = createLocalStorageBackend(storageRoot);
     const mockAnswerGenerator: AnswerGenerator = {
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       generateAnswer: vi.fn(),
     };
 

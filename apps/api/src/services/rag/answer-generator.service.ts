@@ -240,7 +240,7 @@ export function classifyGenerationError(err: unknown): GenerationError {
 }
 
 /**
- * Generates structured grounded answers using @google/genai (gemini-2.5-flash).
+ * Generates structured grounded answers using @google/genai (gemini-3.5-flash-lite).
  */
 export class GeminiAnswerGenerator implements AnswerGenerator {
   readonly model: string;

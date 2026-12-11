@@ -8,7 +8,7 @@ A TypeScript monorepo for a private, source-grounded document chat application u
 - **Backend**: Express 5, TypeScript (`NodeNext`), Zod, Argon2id (`argon2`), `express-rate-limit`, Helmet, CORS
 - **Database**: PostgreSQL 17 with `pgvector` 1.0.0 (Docker Compose)
 - **ORM**: Prisma 6 (`@prisma/client` + SQL migrations for `pgvector` extension and HNSW index)
-- **AI provider (future phases)**: Google Gemini API (`@google/genai`; `gemini-2.5-flash` and `gemini-embedding-001` at 768 dimensions)
+- **AI provider (future phases)**: Google Gemini API (`@google/genai`; `gemini-3.5-flash-lite` and `gemini-embedding-001` at 768 dimensions)
 - **Testing**: Vitest + Supertest against an isolated `docuchat_test` database
 
 ## Prerequisites
