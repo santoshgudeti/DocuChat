@@ -8,6 +8,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { createApp } from '../src/app.js';
 import { parseEnv } from '../src/config/env.js';
 import { createPrismaClient } from '../src/db/prisma.js';
+import {
+  deleteOwnedDocument,
+  finalizePurgeDeletedDocument,
+} from '../src/services/deletion.service.js';
 import { persistDocumentVersionChunks } from '../src/services/ingestion/chunk-persistence.service.js';
 import {
   EmbeddingError,
@@ -520,9 +524,143 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
 
     expect(modelAbstainRes.status).toBe(201);
     expect(modelAbstainRes.body.insufficientEvidence).toBe(true);
+    expect(modelAbstainRes.body.assistantMessage.content).toBe(INSUFFICIENT_EVIDENCE_ANSWER);
     expect(modelAbstainRes.body.assistantMessage.sources).toEqual([]);
     expect(generateAnswerMock).toHaveBeenCalledTimes(1);
     expect(await prisma.messageSource.count()).toBe(0);
+
+    // Case D reload check: normalized abstention remains identifiable on GET /conversations/:id
+    const reloadedConv = await request(app)
+      .get(`/conversations/${convId}`)
+      .set('Cookie', user.cookie);
+    expect(reloadedConv.status).toBe(200);
+    const reloadedAssistant = reloadedConv.body.conversation.messages.filter(
+      (m: { role: string }) => m.role === 'ASSISTANT',
+    );
+    expect(reloadedAssistant).toHaveLength(2);
+    for (const msg of reloadedAssistant) {
+      expect(msg.content).toBe(INSUFFICIENT_EVIDENCE_ANSWER);
+      expect(msg.sources).toEqual([]);
+    }
+  });
+
+  it('forces abstention when insufficientEvidence=false lacks valid citations (A/B) while preserving valid cited answers (C)', async () => {
+    const queryVec = makeAngleVector768(1, 0);
+    const generateAnswerMock = vi
+      .fn()
+      // A: empty citedLabels despite insufficientEvidence: false
+      .mockResolvedValueOnce({
+        answer: 'Unsupported claim',
+        insufficientEvidence: false,
+        citedLabels: [],
+      })
+      // B: only hallucinated label S99 despite insufficientEvidence: false
+      .mockResolvedValueOnce({
+        answer: 'Unsupported claim citing fake source [S99].',
+        insufficientEvidence: false,
+        citedLabels: ['S99'],
+      })
+      // C: valid citation S1 -> preserved as grounded answer with verified metadata
+      .mockResolvedValueOnce({
+        answer: 'Annual warranty coverage is 24 months [S1].',
+        insufficientEvidence: false,
+        citedLabels: ['S1'],
+      });
+
+    const storage = createLocalStorageBackend(storageRoot);
+    const app = createApp({
+      prisma,
+      env: makeTestEnv(storageRoot),
+      storage,
+      embeddingProvider: makeFixedQueryProvider(queryVec),
+      answerGenerator: {
+        model: 'gemini-3.5-flash-lite',
+        generateAnswer: generateAnswerMock,
+      },
+      rateLimit: { enabled: false },
+    });
+
+    const user = await registerUser(app, 'grounding-enforce@example.com');
+    const seeded = await seedReadyDocument({
+      userId: user.userId,
+      title: 'Warranty Terms',
+      chunks: [
+        {
+          chunkIndex: 0,
+          content: 'Standard hardware warranty covers 24 months from purchase date.',
+          pageStart: 4,
+          pageEnd: 4,
+          embedding: makeAngleVector768(1, 0),
+        },
+      ],
+    });
+
+    const convRes = await request(app)
+      .post('/conversations')
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ title: 'Citation Grounding Checks' });
+    const convId = convRes.body.conversation.id as string;
+
+    // A: empty citedLabels forced into abstention
+    const emptyLabelsRes = await request(app)
+      .post(`/conversations/${convId}/messages`)
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ content: 'Question with empty labels' });
+
+    expect(emptyLabelsRes.status).toBe(201);
+    expect(emptyLabelsRes.body.insufficientEvidence).toBe(true);
+    expect(emptyLabelsRes.body.assistantMessage.content).toBe(INSUFFICIENT_EVIDENCE_ANSWER);
+    expect(emptyLabelsRes.body.assistantMessage.sources).toEqual([]);
+
+    // B: hallucinated label only -> forced into abstention
+    const fakeLabelRes = await request(app)
+      .post(`/conversations/${convId}/messages`)
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ content: 'Question with hallucinated label' });
+
+    expect(fakeLabelRes.status).toBe(201);
+    expect(fakeLabelRes.body.insufficientEvidence).toBe(true);
+    expect(fakeLabelRes.body.assistantMessage.content).toBe(INSUFFICIENT_EVIDENCE_ANSWER);
+    expect(fakeLabelRes.body.assistantMessage.sources).toEqual([]);
+    expect(await prisma.messageSource.count()).toBe(0);
+
+    // C: valid S1 label preserved with verified backend source metadata
+    const validRes = await request(app)
+      .post(`/conversations/${convId}/messages`)
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ content: 'How long is the warranty?' });
+
+    expect(validRes.status).toBe(201);
+    expect(validRes.body.insufficientEvidence).toBe(false);
+    expect(validRes.body.assistantMessage.content).toBe('Annual warranty coverage is 24 months [S1].');
+    expect(validRes.body.assistantMessage.sources).toHaveLength(1);
+    expect(validRes.body.assistantMessage.sources[0]).toMatchObject({
+      documentChunkId: seeded.chunks[0]!.id,
+      documentId: seeded.doc.id,
+      documentVersionId: seeded.version.id,
+      documentTitle: 'Warranty Terms',
+      pageStart: 4,
+      pageEnd: 4,
+      rank: 1,
+    });
+
+    // Reload persistence check (A/B remain canonical abstentions; C retains source)
+    const reloaded = await request(app).get(`/conversations/${convId}`).set('Cookie', user.cookie);
+    expect(reloaded.status).toBe(200);
+    const assistantMessages = reloaded.body.conversation.messages.filter(
+      (m: { role: string }) => m.role === 'ASSISTANT',
+    );
+    expect(assistantMessages).toHaveLength(3);
+    expect(assistantMessages[0].content).toBe(INSUFFICIENT_EVIDENCE_ANSWER);
+    expect(assistantMessages[0].sources).toEqual([]);
+    expect(assistantMessages[1].content).toBe(INSUFFICIENT_EVIDENCE_ANSWER);
+    expect(assistantMessages[1].sources).toEqual([]);
+    expect(assistantMessages[2].content).toBe('Annual warranty coverage is 24 months [S1].');
+    expect(assistantMessages[2].sources).toHaveLength(1);
   });
 
   it('handles provider errors, timeouts, malformed model output, and retrieval failures cleanly with zero partial messages', async () => {
@@ -682,5 +820,476 @@ describe('Phase 3C.2: Grounded AI Chat, Citations, Conversations & Failure Handl
     expect(dbFailRes.body.error.code).toBe('RETRIEVAL_UNAVAILABLE');
     expect(dbFailRes.body.error.message).not.toContain('secret_column');
     expect(await prisma.message.count({ where: { conversationId: convId } })).toBe(0);
+  });
+
+  it('prevents chat-vs-deletion citation races across tombstoning, row-locked purge, historical deletion, and multi-document scoping (A-E)', async () => {
+    const queryVec = makeAngleVector768(1, 0);
+    const storage = createLocalStorageBackend(storageRoot);
+    const generateAnswerMock = vi.fn();
+
+    const app = createApp({
+      prisma,
+      env: makeTestEnv(storageRoot),
+      storage,
+      embeddingProvider: makeFixedQueryProvider(queryVec),
+      answerGenerator: {
+        model: 'gemini-3.5-flash-lite',
+        generateAnswer: generateAnswerMock,
+      },
+      rateLimit: { enabled: false },
+    });
+
+    const user = await registerUser(app, 'm2-race@example.com');
+    const convRes = await request(app)
+      .post('/conversations')
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ title: 'Deletion Race Verification' });
+    const convId = convRes.body.conversation.id as string;
+
+    // A & D: Normal active document citation, followed by later historical deletion
+    const docHist = await seedReadyDocument({
+      userId: user.userId,
+      title: 'Historical Spec',
+      chunks: [
+        {
+          chunkIndex: 0,
+          content: 'Historical baseline throughput is 500 req/s.',
+          pageStart: 1,
+          pageEnd: 1,
+          embedding: makeAngleVector768(1, 0),
+        },
+      ],
+    });
+
+    generateAnswerMock.mockResolvedValueOnce({
+      answer: 'Historical throughput is 500 req/s [S1].',
+      insufficientEvidence: false,
+      citedLabels: ['S1'],
+    });
+
+    const activeTurn = await request(app)
+      .post(`/conversations/${convId}/messages`)
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ content: 'What is the historical baseline throughput?' });
+
+    expect(activeTurn.status).toBe(201);
+    expect(activeTurn.body.assistantMessage.hasDeletedSources).toBe(false);
+    expect(activeTurn.body.assistantMessage.sources).toHaveLength(1);
+    const histMsgId = activeTurn.body.assistantMessage.id as string;
+
+    await deleteOwnedDocument(prisma, storage, docHist.doc.id, user.userId);
+
+    const histMsgAfterDelete = await prisma.message.findUniqueOrThrow({
+      where: { id: histMsgId },
+      include: { sources: true },
+    });
+    expect(histMsgAfterDelete.content).toBe('Historical throughput is 500 req/s [S1].');
+    expect(histMsgAfterDelete.hasDeletedSources).toBe(true);
+    expect(histMsgAfterDelete.sources).toEqual([]);
+
+    // B: Document tombstoned BEFORE chat source persistence (chunks still in DB awaiting unlink)
+    const docTomb = await seedReadyDocument({
+      userId: user.userId,
+      title: 'Tombstoned Manual',
+      chunks: [
+        {
+          chunkIndex: 0,
+          content: 'Secret tombstoned manual threshold is 99 units.',
+          pageStart: 3,
+          pageEnd: 3,
+          embedding: makeAngleVector768(1, 0),
+        },
+      ],
+    });
+
+    const failingUnlinkStorage = {
+      ...storage,
+      async unlinkStorageKey() {
+        throw Object.assign(new Error('Simulated transient EIO'), { code: 'EIO' });
+      },
+    };
+
+    generateAnswerMock.mockImplementationOnce(async () => {
+      await expect(
+        deleteOwnedDocument(prisma, failingUnlinkStorage, docTomb.doc.id, user.userId),
+      ).rejects.toMatchObject({ code: 'PARTIAL_DELETION_FAILED' });
+
+      return {
+        answer: 'Threshold is 99 units [S1].',
+        insufficientEvidence: false,
+        citedLabels: ['S1'],
+      };
+    });
+
+    const tombTurn = await request(app)
+      .post(`/conversations/${convId}/messages`)
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ content: 'What is the tombstoned manual threshold?' });
+
+    expect(tombTurn.status).toBe(201);
+    expect(tombTurn.body.assistantMessage.sources).toEqual([]);
+    expect(tombTurn.body.assistantMessage.hasDeletedSources).toBe(true);
+    expect(
+      await prisma.messageSource.count({
+        where: { messageId: tombTurn.body.assistantMessage.id as string },
+      }),
+    ).toBe(0);
+
+    // Clean up tombstoned doc for next sub-case
+    await deleteOwnedDocument(prisma, storage, docTomb.doc.id, user.userId);
+
+    // C: Chat persistence racing against an active PostgreSQL FOR UPDATE deletion transaction
+    const docLockRace = await seedReadyDocument({
+      userId: user.userId,
+      title: 'Concurrent Purge Doc',
+      chunks: [
+        {
+          chunkIndex: 0,
+          content: 'Concurrent purge parameter is 42.',
+          pageStart: 2,
+          pageEnd: 2,
+          embedding: makeAngleVector768(1, 0),
+        },
+      ],
+    });
+
+    let signalTxLocked!: () => void;
+    const txLocked = new Promise<void>((resolve) => {
+      signalTxLocked = resolve;
+    });
+    let releaseTxPurge!: () => void;
+    const waitToFinishPurge = new Promise<void>((resolve) => {
+      releaseTxPurge = resolve;
+    });
+
+    const generationReached = new Promise<void>((resolve) => {
+      generateAnswerMock.mockImplementationOnce(async () => {
+        resolve();
+        await txLocked;
+        return {
+          answer: 'Parameter is 42 [S1].',
+          insufficientEvidence: false,
+          citedLabels: ['S1'],
+        };
+      });
+    });
+
+    const chatRacePromise = request(app)
+      .post(`/conversations/${convId}/messages`)
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ content: 'What is the concurrent purge parameter?' })
+      .then((res) => res);
+
+    await generationReached;
+
+    const purgeLockTxPromise = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`
+          SELECT id FROM documents WHERE id = ${docLockRace.doc.id}::uuid FOR UPDATE
+        `;
+        await tx.document.deleteMany({ where: { id: docLockRace.doc.id } });
+        signalTxLocked();
+        await waitToFinishPurge;
+      },
+      { timeout: 10_000 },
+    );
+
+    // Wait deterministically until PostgreSQL reports the chat transaction waiting on our documents row lock.
+    await txLocked;
+    const waitDeadline = Date.now() + 3000;
+    while (Date.now() < waitDeadline) {
+      const waitingLocks = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM pg_locks
+        WHERE locktype IN ('transactionid', 'tuple')
+          AND NOT granted
+      `;
+      if ((waitingLocks[0]?.count ?? 0) > 0) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    releaseTxPurge();
+
+    const [, raceTurn] = await Promise.all([purgeLockTxPromise, chatRacePromise]);
+    expect(raceTurn.status).toBe(201);
+    expect(raceTurn.body.assistantMessage.sources).toEqual([]);
+    expect(raceTurn.body.assistantMessage.hasDeletedSources).toBe(true);
+    expect(
+      await prisma.messageSource.count({
+        where: { messageId: raceTurn.body.assistantMessage.id as string },
+      }),
+    ).toBe(0);
+
+    // Confirm finalizePurgeDeletedDocument also stays idempotent
+    expect(await finalizePurgeDeletedDocument(prisma, storage, docLockRace.doc.id, user.userId)).toBe(
+      true,
+    );
+
+    // E: Multiple document sources — deleting docA preserves citations to active docB
+    const docA = await seedReadyDocument({
+      userId: user.userId,
+      title: 'Deleted Source Alpha',
+      chunks: [
+        {
+          chunkIndex: 0,
+          content: 'Alpha fact: 100 units.',
+          pageStart: 1,
+          pageEnd: 1,
+          embedding: makeAngleVector768(1, 0),
+        },
+      ],
+    });
+    const docB = await seedReadyDocument({
+      userId: user.userId,
+      title: 'Active Source Beta',
+      chunks: [
+        {
+          chunkIndex: 0,
+          content: 'Beta fact: 200 units.',
+          pageStart: 5,
+          pageEnd: 5,
+          embedding: makeAngleVector768(1, 0),
+        },
+      ],
+    });
+
+    generateAnswerMock.mockImplementationOnce(async (input) => {
+      // Delete docA completely while generation is running, leaving docB active.
+      await deleteOwnedDocument(prisma, storage, docA.doc.id, user.userId);
+      const betaLabel = input.sources.find((s) => s.documentTitle === 'Active Source Beta')!.label;
+      const alphaLabel = input.sources.find((s) => s.documentTitle === 'Deleted Source Alpha')!.label;
+      return {
+        answer: `Alpha 100 [${alphaLabel}] and Beta 200 [${betaLabel}].`,
+        insufficientEvidence: false,
+        citedLabels: [alphaLabel, betaLabel],
+      };
+    });
+
+    const multiDocTurn = await request(app)
+      .post(`/conversations/${convId}/messages`)
+      .set('Cookie', user.cookie)
+      .set('Origin', 'http://localhost:3000')
+      .send({ content: 'Compare Alpha and Beta facts' });
+
+    expect(multiDocTurn.status).toBe(201);
+    expect(multiDocTurn.body.insufficientEvidence).toBe(false);
+    expect(multiDocTurn.body.assistantMessage.hasDeletedSources).toBe(true);
+    expect(multiDocTurn.body.assistantMessage.sources).toHaveLength(1);
+    expect(multiDocTurn.body.assistantMessage.sources[0]).toMatchObject({
+      documentId: docB.doc.id,
+      documentChunkId: docB.chunks[0]!.id,
+      documentTitle: 'Active Source Beta',
+      pageStart: 5,
+      pageEnd: 5,
+      rank: 1,
+    });
+  });
+
+  it('Scenario C: blocks concurrent deleteOwnedDocument FOR UPDATE while chat holds FOR SHARE post-revalidation, then flags hasDeletedSources and purges cleanly', async () => {
+    const queryVec = makeAngleVector768(1, 0);
+    const storage = createLocalStorageBackend(storageRoot);
+    const chatPrisma = createPrismaClient(testDatabaseUrl);
+
+    let signalReadyBeforeAssistantInsert!: () => void;
+    const readyBeforeAssistantInsert = new Promise<void>((resolve) => {
+      signalReadyBeforeAssistantInsert = resolve;
+    });
+
+    let releaseAssistantInsert!: () => void;
+    const allowAssistantInsert = new Promise<void>((resolve) => {
+      releaseAssistantInsert = resolve;
+    });
+
+    try {
+      const chatPrismaProxy = new Proxy(chatPrisma, {
+        get(target, prop) {
+          if (prop === '$transaction') {
+            return async (
+              fn: (tx: unknown) => Promise<unknown>,
+              txOpts?: { maxWait?: number; timeout?: number },
+            ) =>
+              target.$transaction(
+                async (realTx) => {
+                  const txProxy = new Proxy(realTx, {
+                    get(txTarget, txProp) {
+                      if (txProp === 'message') {
+                        return new Proxy(txTarget.message, {
+                          get(msgTarget, msgProp) {
+                            if (msgProp === 'create') {
+                              return async (args: { data?: { role?: string } }) => {
+                                if (args?.data?.role === 'ASSISTANT') {
+                                  // Paused strictly AFTER FOR SHARE, conversation lock, and validChunks revalidation,
+                                  // and BEFORE inserting ASSISTANT message + nested MessageSource records.
+                                  signalReadyBeforeAssistantInsert();
+                                  await allowAssistantInsert;
+                                }
+                                return msgTarget.create(
+                                  args as Parameters<typeof msgTarget.create>[0],
+                                );
+                              };
+                            }
+                            return Reflect.get(msgTarget, msgProp);
+                          },
+                        });
+                      }
+                      return Reflect.get(txTarget, txProp);
+                    },
+                  });
+                  return fn(txProxy);
+                },
+                { timeout: 10_000, ...txOpts },
+              );
+          }
+          return Reflect.get(target, prop);
+        },
+      }) as PrismaClient;
+
+      const generateAnswerMock = vi.fn().mockResolvedValue({
+        answer: 'Reactor nominal pressure is 155 bar [S1].',
+        insufficientEvidence: false,
+        citedLabels: ['S1'],
+      });
+
+      const app = createApp({
+        prisma: chatPrismaProxy,
+        env: makeTestEnv(storageRoot),
+        storage,
+        embeddingProvider: makeFixedQueryProvider(queryVec),
+        answerGenerator: {
+          model: 'gemini-3.5-flash-lite',
+          generateAnswer: generateAnswerMock,
+        },
+        rateLimit: { enabled: false },
+      });
+
+      const user = await registerUser(app, 'scenario-c-lock@example.com');
+      const seeded = await seedReadyDocument({
+        userId: user.userId,
+        title: 'Scenario C Lock Spec',
+        chunks: [
+          {
+            chunkIndex: 0,
+            content: 'Reactor nominal operating pressure is 155 bar.',
+            pageStart: 7,
+            pageEnd: 7,
+            embedding: makeAngleVector768(1, 0),
+          },
+        ],
+      });
+
+      const convRes = await request(app)
+        .post('/conversations')
+        .set('Cookie', user.cookie)
+        .set('Origin', 'http://localhost:3000')
+        .send({ title: 'Scenario C Barrier Chat' });
+      expect(convRes.status).toBe(201);
+      const convId = convRes.body.conversation.id as string;
+
+      // 1-4. Start chat request; it acquires FOR SHARE, revalidates chunks, and pauses before ASSISTANT+MessageSource insert.
+      const chatPromise = request(app)
+        .post(`/conversations/${convId}/messages`)
+        .set('Cookie', user.cookie)
+        .set('Origin', 'http://localhost:3000')
+        .send({ content: 'What is the nominal operating pressure?' })
+        .then((res) => res);
+
+      await readyBeforeAssistantInsert;
+
+      // 5. Start deleteOwnedDocument concurrently using separate prisma connection/transaction.
+      let deleteSettled = false;
+      const deletePromise = deleteOwnedDocument(prisma, storage, seeded.doc.id, user.userId).then(
+        (res) => {
+          deleteSettled = true;
+          return res;
+        },
+      );
+
+      // 6. Confirm PostgreSQL reports deleteOwnedDocument's FOR UPDATE waiting on documents lock while chat holds FOR SHARE.
+      let observedLockWait: {
+        pid: number;
+        wait_event_type: string | null;
+        wait_event: string | null;
+        locktype: string;
+        mode: string;
+      } | null = null;
+
+      const waitGuardDeadline = Date.now() + 5000;
+      while (Date.now() < waitGuardDeadline) {
+        const lockRows = await prisma.$queryRaw<
+          Array<{
+            pid: number;
+            wait_event_type: string | null;
+            wait_event: string | null;
+            locktype: string;
+            mode: string;
+          }>
+        >`
+          SELECT
+            a.pid,
+            a.wait_event_type,
+            a.wait_event,
+            l.locktype,
+            l.mode
+          FROM pg_stat_activity a
+          INNER JOIN pg_locks l ON l.pid = a.pid
+          WHERE a.datname = current_database()
+            AND a.pid <> pg_backend_pid()
+            AND a.state = 'active'
+            AND a.wait_event_type = 'Lock'
+            AND NOT l.granted
+            AND a.query LIKE '%FROM documents%'
+            AND a.query LIKE '%FOR UPDATE%'
+        `;
+        if (lockRows[0]) {
+          observedLockWait = lockRows[0];
+          break;
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+
+      expect(observedLockWait).not.toBeNull();
+      expect(observedLockWait?.wait_event_type).toBe('Lock');
+      expect(deleteSettled).toBe(false);
+
+      // Confirm document row has NOT yet been tombstoned while deletion is blocked.
+      const preReleaseDoc = await prisma.document.findUniqueOrThrow({
+        where: { id: seeded.doc.id },
+        select: { status: true, deletedAt: true },
+      });
+      expect(preReleaseDoc.status).toBe('ACTIVE');
+      expect(preReleaseDoc.deletedAt).toBeNull();
+
+      // 7-9. Release barrier -> chat inserts MessageSource and commits -> deletion unblocks, tombstones, flags, and purges.
+      releaseAssistantInsert();
+      const [chatRes, deleteRes] = await Promise.all([chatPromise, deletePromise]);
+
+      expect(chatRes.status).toBe(201);
+      expect(deleteRes).toEqual({ deleted: true, id: seeded.doc.id });
+
+      const assistantMsgId = chatRes.body.assistantMessage.id as string;
+
+      // 10. Verify document purged, message preserved, hasDeletedSources === true, and zero MessageSource records remain.
+      expect(await prisma.document.count({ where: { id: seeded.doc.id } })).toBe(0);
+      expect(await prisma.documentChunk.count({ where: { documentVersionId: seeded.version.id } })).toBe(
+        0,
+      );
+      expect(await prisma.messageSource.count({ where: { messageId: assistantMsgId } })).toBe(0);
+
+      const persistedAssistant = await prisma.message.findUniqueOrThrow({
+        where: { id: assistantMsgId },
+        include: { sources: true },
+      });
+      expect(persistedAssistant.content).toBe('Reactor nominal pressure is 155 bar [S1].');
+      expect(persistedAssistant.hasDeletedSources).toBe(true);
+      expect(persistedAssistant.sources).toEqual([]);
+    } finally {
+      releaseAssistantInsert();
+      await chatPrisma.$disconnect().catch(() => undefined);
+    }
   });
 });

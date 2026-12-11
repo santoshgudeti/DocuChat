@@ -1,4 +1,4 @@
-import type { Conversation, Message, MessageSource, PrismaClient } from '@prisma/client';
+import { Prisma, type Conversation, type Message, type MessageSource, type PrismaClient } from '@prisma/client';
 import type {
   AskQuestionResponse,
   ConversationDetailDto,
@@ -345,16 +345,49 @@ export async function askConversationQuestion(
       throw mapAiProviderError(err);
     }
 
-    assistantContent = generated.answer;
-    insufficientEvidence = generated.insufficientEvidence;
-
-    if (!insufficientEvidence) {
+    if (generated.insufficientEvidence) {
+      insufficientEvidence = true;
+      assistantContent = INSUFFICIENT_EVIDENCE_ANSWER;
+      acceptedSources = [];
+    } else {
       acceptedSources = mapAcceptedCitations(generated.citedLabels, sourcesByLabel);
+      if (acceptedSources.length === 0) {
+        // Never return or persist a non-abstaining answer without at least one verified backend citation.
+        insufficientEvidence = true;
+        assistantContent = INSUFFICIENT_EVIDENCE_ANSWER;
+      } else {
+        insufficientEvidence = false;
+        assistantContent = generated.answer;
+      }
     }
   }
 
   // Persist user message, assistant message, and verified backend citations atomically.
+  // Acquire FOR SHARE on candidate documents in deterministic UUID order BEFORE locking
+  // the conversation row, matching deletion/promotion lock ordering (documents -> conversations/messages)
+  // and blocking any concurrent deletion (FOR UPDATE) or non-key status/deleted_at UPDATE
+  // without blocking concurrent chat readers.
   const persisted = await deps.prisma.$transaction(async (tx) => {
+    let lockedActiveDocMap = new Map<string, { status: string; deleted_at: Date | null }>();
+    if (acceptedSources.length > 0) {
+      const candidateDocIds = Array.from(
+        new Set(acceptedSources.map((src) => src.documentId)),
+      ).sort();
+      const docRows = await tx.$queryRaw<
+        Array<{ id: string; status: string; deleted_at: Date | null }>
+      >`
+        SELECT id, status::text AS status, deleted_at
+        FROM documents
+        WHERE id IN (${Prisma.join(candidateDocIds.map((id) => Prisma.sql`${id}::uuid`))})
+          AND user_id = ${input.userId}::uuid
+        ORDER BY id ASC
+        FOR SHARE
+      `;
+      lockedActiveDocMap = new Map(
+        docRows.map((row) => [row.id, { status: row.status, deleted_at: row.deleted_at }]),
+      );
+    }
+
     const lockedConv = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT id
       FROM conversations
@@ -369,16 +402,37 @@ export async function askConversationQuestion(
 
     let survivingSources = acceptedSources;
     let hasDeletedSources = false;
+    let finalAssistantContent = assistantContent;
+    let finalInsufficientEvidence = insufficientEvidence;
 
     if (acceptedSources.length > 0) {
-      const candidateChunkIds = acceptedSources.map((src) => src.chunkId);
-      const existingChunks = await tx.documentChunk.findMany({
-        where: { id: { in: candidateChunkIds } },
-        select: { id: true },
+      const candidateChunkIds = Array.from(new Set(acceptedSources.map((src) => src.chunkId)));
+      const validChunks = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT dc.id
+        FROM document_chunks dc
+        INNER JOIN document_versions dv ON dv.id = dc.document_version_id
+        INNER JOIN documents d ON d.id = dv.document_id
+        WHERE dc.id IN (${Prisma.join(candidateChunkIds.map((id) => Prisma.sql`${id}::uuid`))})
+          AND d.user_id = ${input.userId}::uuid
+          AND d.status = 'ACTIVE'
+          AND d.deleted_at IS NULL
+          AND dv.id = d.active_version_id
+          AND dv.processing_status = 'READY'
+      `;
+
+      const validIds = new Set(validChunks.map((c) => c.id));
+      const droppedSources = acceptedSources.filter((src) => !validIds.has(src.chunkId));
+      survivingSources = acceptedSources.filter((src) => validIds.has(src.chunkId));
+
+      hasDeletedSources = droppedSources.some((src) => {
+        const docState = lockedActiveDocMap.get(src.documentId);
+        return !docState || docState.status !== 'ACTIVE' || docState.deleted_at !== null;
       });
-      const existingIds = new Set(existingChunks.map((c) => c.id));
-      survivingSources = acceptedSources.filter((src) => existingIds.has(src.chunkId));
-      hasDeletedSources = survivingSources.length < acceptedSources.length;
+
+      if (survivingSources.length === 0 && !hasDeletedSources) {
+        finalInsufficientEvidence = true;
+        finalAssistantContent = INSUFFICIENT_EVIDENCE_ANSWER;
+      }
     }
 
     const userTimestamp = new Date();
@@ -398,7 +452,7 @@ export async function askConversationQuestion(
       data: {
         conversationId: conversation.id,
         role: 'ASSISTANT',
-        content: assistantContent,
+        content: finalAssistantContent,
         hasDeletedSources,
         createdAt: assistantTimestamp,
         ...(survivingSources.length > 0
@@ -431,12 +485,12 @@ export async function askConversationQuestion(
       data: { updatedAt: assistantTimestamp },
     });
 
-    return { userMsg, assistantMsg };
+    return { userMsg, assistantMsg, finalInsufficientEvidence };
   });
 
   return {
     userMessage: toMessageDto(persisted.userMsg),
     assistantMessage: toMessageDto(persisted.assistantMsg),
-    insufficientEvidence,
+    insufficientEvidence: persisted.finalInsufficientEvidence,
   };
 }

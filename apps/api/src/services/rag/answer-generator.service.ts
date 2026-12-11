@@ -181,7 +181,11 @@ export function parseAndValidateModelResponse(rawText: string | undefined): Gene
     );
   }
 
-  return validated.data;
+  return {
+    answer: validated.data.answer,
+    insufficientEvidence: validated.data.insufficientEvidence,
+    citedLabels: validated.data.insufficientEvidence ? [] : validated.data.citedLabels,
+  };
 }
 
 export function classifyGenerationError(err: unknown): GenerationError {
