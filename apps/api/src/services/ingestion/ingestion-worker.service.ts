@@ -129,7 +129,7 @@ export async function claimNextIngestionJobs(
           AND d.deleted_at IS NULL
           AND dv.attempt_count < ${options.maxAttempts}
           AND (
-            (dv.processing_status = 'PENDING' AND dv.next_retry_at <= NOW())
+            (dv.processing_status = 'PENDING' AND (dv.attempt_count = 0 OR dv.next_retry_at <= NOW()))
             OR (
               dv.processing_status = 'PROCESSING'
               AND dv.lease_expires_at IS NOT NULL
@@ -441,6 +441,7 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
   let stopped = false;
   let stopPromise: Promise<void> | null = null;
   let claimInFlight: Promise<number> | null = null;
+  let drainPending = false;
 
   async function processClaimedJob(job: ClaimedIngestionJob): Promise<void> {
     const jobAbortController = new AbortController();
@@ -573,6 +574,7 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
     }
 
     if (claimInFlight) {
+      drainPending = true;
       return claimInFlight;
     }
 
@@ -604,6 +606,12 @@ export function createIngestionWorker(options: IngestionWorkerOptions): Ingestio
         return claimed.length;
       } finally {
         claimInFlight = null;
+        if (drainPending && !stopped) {
+          drainPending = false;
+          void drainOnce().catch((err) => {
+            logError(`Ingestion queued drain error: ${sanitizeErrorForLog(err)}`);
+          });
+        }
       }
     })();
 

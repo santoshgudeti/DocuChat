@@ -126,6 +126,9 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
         title: body.title,
       });
 
+      console.info(
+        `[ingest] queued versionId=${created.version.id} documentId=${created.document.id}`,
+      );
       deps.onDocumentQueued?.();
       res.status(201).json(created);
     } finally {
@@ -168,6 +171,9 @@ export function createDocumentsRouter(deps: DocumentsRouterDeps): Router {
         originalName: req.file.originalname,
       });
 
+      console.info(
+        `[ingest] queued replacement versionId=${result.version.id} documentId=${result.document.id}`,
+      );
       deps.onDocumentQueued?.();
       res.status(202).json(result);
     } finally {
