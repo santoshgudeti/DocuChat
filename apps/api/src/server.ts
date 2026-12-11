@@ -5,6 +5,7 @@ import { prisma } from './db/prisma.js';
 import { createServerLifecycle } from './lifecycle.js';
 import { GeminiEmbeddingProvider } from './services/ingestion/embedding.service.js';
 import { createIngestionWorker } from './services/ingestion/ingestion-worker.service.js';
+import { GeminiAnswerGenerator } from './services/rag/answer-generator.service.js';
 import { reconcileStorageAndDeletions } from './services/reconciliation.service.js';
 import {
   createLocalStorageBackend,
@@ -39,10 +40,18 @@ const ingestionWorker = createIngestionWorker({
   maxAttempts: env.INGEST_MAX_ATTEMPTS,
 });
 
+const answerGenerator = new GeminiAnswerGenerator({
+  apiKey: env.GEMINI_API_KEY,
+  model: env.GEMINI_GENERATION_MODEL,
+  requestTimeoutMs: env.GEMINI_GENERATION_TIMEOUT_MS,
+});
+
 const app = createApp({
   prisma,
   env,
   storage,
+  embeddingProvider,
+  answerGenerator,
   rateLimit: { enabled: env.NODE_ENV !== 'test' },
   onDocumentQueued: () => ingestionWorker.notifyNewJob(),
 });

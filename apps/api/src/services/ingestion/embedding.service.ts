@@ -1,5 +1,6 @@
 import { sanitizeErrorForLog } from '../../utils/errors.js';
 import { geminiModels, getGeminiClient } from '../ai/gemini.client.js';
+import { categorizeGenAiError, runWithAbortAndTimeout } from '../ai/gemini-errors.js';
 
 export const DEFAULT_EMBEDDING_TASK_TYPE = 'RETRIEVAL_DOCUMENT';
 export const QUERY_EMBEDDING_TASK_TYPE = 'RETRIEVAL_QUERY';
@@ -73,19 +74,6 @@ export interface GeminiEmbeddingProviderOptions {
   clientFactory?: () => GeminiClientLike;
 }
 
-const TRANSIENT_NETWORK_CODES = new Set([
-  'ETIMEDOUT',
-  'ESOCKETTIMEDOUT',
-  'ECONNRESET',
-  'ECONNREFUSED',
-  'ENOTFOUND',
-  'EAI_AGAIN',
-  'EPIPE',
-  'UND_ERR_CONNECT_TIMEOUT',
-  'UND_ERR_SOCKET',
-  'UND_ERR_HEADERS_TIMEOUT',
-]);
-
 /**
  * Validates exact vector dimensionality, finite numeric coordinates, and non-zero L2 norm,
  * then returns a unit-normalized vector compatible with pgvector cosine similarity search.
@@ -132,29 +120,6 @@ export function validateAndNormalizeVector(
   return normalized;
 }
 
-function readHttpStatus(err: unknown): number | null {
-  if (!err || typeof err !== 'object') return null;
-  const candidate = err as { status?: unknown; statusCode?: unknown };
-  if (typeof candidate.status === 'number') return candidate.status;
-  if (typeof candidate.statusCode === 'number') return candidate.statusCode;
-  return null;
-}
-
-function readErrorCodes(err: unknown): string[] {
-  const codes: string[] = [];
-  let cursor: unknown = err;
-  let depth = 0;
-  while (cursor && typeof cursor === 'object' && depth < 4) {
-    const obj = cursor as { code?: unknown; statusText?: unknown; cause?: unknown };
-    if (typeof obj.code === 'string') {
-      codes.push(obj.code.toUpperCase());
-    }
-    cursor = obj.cause;
-    depth += 1;
-  }
-  return codes;
-}
-
 export function classifyEmbeddingError(
   err: unknown,
   options: { timedOut?: boolean; aborted?: boolean } = {},
@@ -163,94 +128,52 @@ export function classifyEmbeddingError(
     return err;
   }
 
-  if (options.aborted) {
-    return new EmbeddingError('EMBEDDING_ABORTED', 'Embedding request was aborted.', false);
+  const meta = err as { _genAiTimedOut?: boolean; _genAiAborted?: boolean } | null;
+  const timedOut = options.timedOut ?? meta?._genAiTimedOut ?? false;
+  const aborted = options.aborted ?? meta?._genAiAborted ?? false;
+
+  switch (categorizeGenAiError(err, { timedOut, aborted })) {
+    case 'ABORTED':
+      return new EmbeddingError('EMBEDDING_ABORTED', 'Embedding request was aborted.', false);
+    case 'TIMEOUT':
+      return new EmbeddingError('EMBEDDING_TIMEOUT', 'Gemini embedding request timed out.', true);
+    case 'MISSING_API_KEY':
+      return new EmbeddingError(
+        'EMBEDDING_MISSING_API_KEY',
+        'GEMINI_API_KEY is not configured on the server.',
+        false,
+      );
+    case 'RATE_LIMITED':
+      return new EmbeddingError(
+        'EMBEDDING_RATE_LIMITED',
+        'Gemini embedding API rate limit reached.',
+        true,
+      );
+    case 'AUTH_FAILED':
+      return new EmbeddingError(
+        'EMBEDDING_AUTH_FAILED',
+        'Gemini API authentication or authorization failed.',
+        false,
+      );
+    case 'INVALID_CONFIG':
+      return new EmbeddingError(
+        'EMBEDDING_INVALID_CONFIG',
+        `Invalid Gemini embedding configuration: ${sanitizeErrorForLog(err)}`,
+        false,
+      );
+    case 'TRANSIENT_FAILURE':
+      return new EmbeddingError(
+        'EMBEDDING_TRANSIENT_FAILURE',
+        'Temporary Gemini API or network failure during embedding generation.',
+        true,
+      );
+    default:
+      return new EmbeddingError(
+        'EMBEDDING_INVALID_RESPONSE',
+        `Gemini embedding failed: ${sanitizeErrorForLog(err)}`,
+        false,
+      );
   }
-
-  if (options.timedOut) {
-    return new EmbeddingError('EMBEDDING_TIMEOUT', 'Gemini embedding request timed out.', true);
-  }
-
-  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
-  const upperMsg = rawMessage.toUpperCase();
-
-  if (upperMsg.includes('GEMINI_API_KEY IS NOT CONFIGURED')) {
-    return new EmbeddingError(
-      'EMBEDDING_MISSING_API_KEY',
-      'GEMINI_API_KEY is not configured on the server.',
-      false,
-    );
-  }
-
-  const status = readHttpStatus(err);
-  if (status === 429 || upperMsg.includes('RESOURCE_EXHAUSTED') || upperMsg.includes('RATE LIMIT')) {
-    return new EmbeddingError(
-      'EMBEDDING_RATE_LIMITED',
-      'Gemini embedding API rate limit reached.',
-      true,
-    );
-  }
-
-  if (
-    status === 401 ||
-    status === 403 ||
-    upperMsg.includes('UNAUTHENTICATED') ||
-    upperMsg.includes('PERMISSION_DENIED') ||
-    upperMsg.includes('API_KEY_INVALID') ||
-    upperMsg.includes('API KEY NOT VALID')
-  ) {
-    return new EmbeddingError(
-      'EMBEDDING_AUTH_FAILED',
-      'Gemini API authentication or authorization failed.',
-      false,
-    );
-  }
-
-  if (
-    status === 400 ||
-    status === 404 ||
-    upperMsg.includes('INVALID_ARGUMENT') ||
-    upperMsg.includes('NOT_FOUND')
-  ) {
-    return new EmbeddingError(
-      'EMBEDDING_INVALID_CONFIG',
-      `Invalid Gemini embedding configuration: ${sanitizeErrorForLog(err)}`,
-      false,
-    );
-  }
-
-  if (
-    (status !== null && status >= 500 && status <= 599) ||
-    upperMsg.includes('UNAVAILABLE') ||
-    upperMsg.includes('DEADLINE_EXCEEDED') ||
-    upperMsg.includes('INTERNAL')
-  ) {
-    return new EmbeddingError(
-      'EMBEDDING_TRANSIENT_FAILURE',
-      'Temporary Gemini API server failure during embedding generation.',
-      true,
-    );
-  }
-
-  const errorCodes = readErrorCodes(err);
-  if (
-    errorCodes.some((code) => TRANSIENT_NETWORK_CODES.has(code)) ||
-    upperMsg.includes('FETCH FAILED') ||
-    upperMsg.includes('NETWORK') ||
-    upperMsg.includes('SOCKET HANG UP')
-  ) {
-    return new EmbeddingError(
-      'EMBEDDING_TRANSIENT_FAILURE',
-      'Temporary network failure communicating with Gemini API.',
-      true,
-    );
-  }
-
-  return new EmbeddingError(
-    'EMBEDDING_INVALID_RESPONSE',
-    `Gemini embedding failed: ${sanitizeErrorForLog(err)}`,
-    false,
-  );
 }
 
 /**
@@ -388,50 +311,22 @@ export class GeminiEmbeddingProvider implements QueryEmbeddingProvider {
     taskType: string,
     externalSignal?: AbortSignal,
   ): Promise<number[][]> {
-    const batchController = new AbortController();
-    let timedOut = false;
-
-    const onExternalAbort = () => batchController.abort();
-    if (externalSignal) {
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-
-    const timeoutHandle = setTimeout(() => {
-      timedOut = true;
-      batchController.abort();
-    }, this.requestTimeoutMs);
-    timeoutHandle.unref?.();
-
     try {
-      const apiPromise = client.models.embedContent({
-        model: this.model,
-        contents: batch,
-        config: {
-          taskType,
-          outputDimensionality: this.dimensions,
-          abortSignal: batchController.signal,
-          httpOptions: { timeout: this.requestTimeoutMs },
-        },
-      });
-
-      const response = await new Promise<Awaited<typeof apiPromise>>((resolve, reject) => {
-        if (batchController.signal.aborted) {
-          reject(new Error('Aborted'));
-          return;
-        }
-        const onAbort = () => reject(new Error('Aborted'));
-        batchController.signal.addEventListener('abort', onAbort, { once: true });
-        apiPromise.then(
-          (val) => {
-            batchController.signal.removeEventListener('abort', onAbort);
-            resolve(val);
-          },
-          (err) => {
-            batchController.signal.removeEventListener('abort', onAbort);
-            reject(err);
-          },
-        );
-      });
+      const { value: response } = await runWithAbortAndTimeout(
+        (signal) =>
+          client.models.embedContent({
+            model: this.model,
+            contents: batch,
+            config: {
+              taskType,
+              outputDimensionality: this.dimensions,
+              abortSignal: signal,
+              httpOptions: { timeout: this.requestTimeoutMs },
+            },
+          }),
+        this.requestTimeoutMs,
+        externalSignal,
+      );
 
       const embeddings = response?.embeddings;
       if (!Array.isArray(embeddings) || embeddings.length !== batch.length) {
@@ -444,15 +339,7 @@ export class GeminiEmbeddingProvider implements QueryEmbeddingProvider {
 
       return embeddings.map((item) => validateAndNormalizeVector(item?.values, this.dimensions));
     } catch (err) {
-      throw classifyEmbeddingError(err, {
-        timedOut,
-        aborted: Boolean(externalSignal?.aborted),
-      });
-    } finally {
-      clearTimeout(timeoutHandle);
-      if (externalSignal) {
-        externalSignal.removeEventListener('abort', onExternalAbort);
-      }
+      throw classifyEmbeddingError(err);
     }
   }
 }

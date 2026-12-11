@@ -104,6 +104,8 @@ const envSchema = z.object({
   RAG_TOP_K: z.coerce.number().int().min(1).max(20).default(6),
   RAG_MIN_SIMILARITY: z.coerce.number().min(0).max(1).default(0.35),
   RAG_MAX_CONTEXT_CHARS: z.coerce.number().int().min(500).max(40_000).default(12_000),
+  RAG_MAX_HISTORY_MESSAGES: z.coerce.number().int().min(0).max(20).default(6),
+  GEMINI_GENERATION_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(30_000),
 }).superRefine((data, ctx) => {
   if (data.INGEST_HEARTBEAT_INTERVAL_MS >= data.INGEST_LEASE_SECONDS * 1000) {
     ctx.addIssue({

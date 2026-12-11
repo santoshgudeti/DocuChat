@@ -53,6 +53,49 @@ export type DocumentDetailDto = DocumentSummaryDto & {
   versions: DocumentVersionDto[];
 };
 
+export type MessageRole = 'USER' | 'ASSISTANT' | 'SYSTEM';
+
+export type MessageSourceDto = {
+  id: string;
+  documentChunkId: string;
+  documentId: string;
+  documentVersionId: string;
+  documentTitle: string;
+  pageStart: number;
+  pageEnd: number;
+  quoteSnippet: string;
+  similarityScore: number | null;
+  rank: number;
+};
+
+export type MessageDto = {
+  id: string;
+  conversationId: string;
+  role: MessageRole;
+  content: string;
+  hasDeletedSources: boolean;
+  createdAt: string;
+  sources: MessageSourceDto[];
+};
+
+export type ConversationSummaryDto = {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount?: number;
+};
+
+export type ConversationDetailDto = ConversationSummaryDto & {
+  messages: MessageDto[];
+};
+
+export type AskQuestionResponse = {
+  userMessage: MessageDto;
+  assistantMessage: MessageDto;
+  insufficientEvidence: boolean;
+};
+
 export type ApiErrorResponse = {
   error: {
     code: string;

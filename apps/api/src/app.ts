@@ -10,7 +10,16 @@ import { createRequireAuth } from './middleware/auth.middleware.js';
 import { createCsrfMiddleware } from './middleware/csrf.middleware.js';
 import { errorHandler } from './middleware/error.middleware.js';
 import { createAuthRouter } from './routes/auth.routes.js';
+import { createConversationsRouter } from './routes/conversations.routes.js';
 import { createDocumentsRouter } from './routes/documents.routes.js';
+import {
+  GeminiEmbeddingProvider,
+  type QueryEmbeddingProvider,
+} from './services/ingestion/embedding.service.js';
+import {
+  GeminiAnswerGenerator,
+  type AnswerGenerator,
+} from './services/rag/answer-generator.service.js';
 import {
   createLocalStorageBackend,
   type StorageBackend,
@@ -22,6 +31,7 @@ export interface RateLimitOptions {
   registerMax?: number;
   loginMax?: number;
   uploadMax?: number;
+  chatMax?: number;
 }
 
 export interface CreateAppOptions {
@@ -29,6 +39,8 @@ export interface CreateAppOptions {
   env: AppEnv;
   rateLimit?: RateLimitOptions;
   storage?: StorageBackend;
+  embeddingProvider?: QueryEmbeddingProvider;
+  answerGenerator?: AnswerGenerator;
   onDocumentQueued?: () => void;
 }
 
@@ -54,6 +66,8 @@ export function createApp({
   env,
   rateLimit: rateLimitOptions,
   storage: customStorage,
+  embeddingProvider: customEmbeddingProvider,
+  answerGenerator: customAnswerGenerator,
   onDocumentQueued,
 }: CreateAppOptions): Express {
   const app = express();
@@ -80,6 +94,7 @@ export function createApp({
   const registerMax = rateLimitOptions?.registerMax ?? 10;
   const loginMax = rateLimitOptions?.loginMax ?? 20;
   const uploadMax = rateLimitOptions?.uploadMax ?? 30;
+  const chatMax = rateLimitOptions?.chatMax ?? 60;
 
   const registerRateLimiter = rateLimitEnabled
     ? createEndpointLimiter(
@@ -105,6 +120,14 @@ export function createApp({
       )
     : noopMiddleware;
 
+  const chatRateLimiter = rateLimitEnabled
+    ? createEndpointLimiter(
+        windowMs,
+        chatMax,
+        'Too many chat requests. Please try again later.',
+      )
+    : noopMiddleware;
+
   const requireAuth = createRequireAuth(prisma, {
     cookieName: env.SESSION_COOKIE_NAME,
     sessionSecret: env.SESSION_TOKEN_SECRET,
@@ -112,6 +135,22 @@ export function createApp({
   });
 
   const storage = customStorage ?? createLocalStorageBackend(env.STORAGE_ROOT);
+  const embeddingProvider =
+    customEmbeddingProvider ??
+    new GeminiEmbeddingProvider({
+      apiKey: env.GEMINI_API_KEY,
+      model: env.GEMINI_EMBEDDING_MODEL,
+      dimensions: env.GEMINI_EMBEDDING_DIMENSIONS,
+      batchSize: env.GEMINI_EMBEDDING_BATCH_SIZE,
+      requestTimeoutMs: env.GEMINI_REQUEST_TIMEOUT_MS,
+    });
+  const answerGenerator =
+    customAnswerGenerator ??
+    new GeminiAnswerGenerator({
+      apiKey: env.GEMINI_API_KEY,
+      model: env.GEMINI_GENERATION_MODEL,
+      requestTimeoutMs: env.GEMINI_GENERATION_TIMEOUT_MS,
+    });
 
   app.get('/health', async (_req, res) => {
     let database: 'ok' | 'error' = 'ok';
@@ -157,6 +196,21 @@ export function createApp({
       maxGlobalQueued: env.INGEST_MAX_GLOBAL_QUEUED,
       maxUserOutstanding: env.INGEST_MAX_USER_OUTSTANDING,
       onDocumentQueued,
+    }),
+  );
+
+  app.use(
+    '/conversations',
+    createConversationsRouter({
+      prisma,
+      requireAuth,
+      chatRateLimiter,
+      embeddingProvider,
+      answerGenerator,
+      topK: env.RAG_TOP_K,
+      minSimilarity: env.RAG_MIN_SIMILARITY,
+      maxContextChars: env.RAG_MAX_CONTEXT_CHARS,
+      maxHistoryMessages: env.RAG_MAX_HISTORY_MESSAGES,
     }),
   );
 
